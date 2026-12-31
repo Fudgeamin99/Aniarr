@@ -40,12 +40,18 @@ class DB:
         if self.c.execute("PRAGMA user_version").fetchone()[0] < 2:
             self.c.execute("ALTER TABLE grabs ADD COLUMN dub INTEGER")   # 0: English was wanted but not found
             self.c.execute("PRAGMA user_version=2")
+        nyaa = self.c.execute("PRAGMA user_version").fetchone()[0] < 3
         if not self.c.execute("SELECT 1 FROM settings WHERE k='seeded'").fetchone():
             # nekoBT answers without a key; one can be added in Settings.
             self.c.execute("INSERT INTO indexers(name,url,apikey,caps) VALUES(?,?,?,?)",
                            ("nekoBT", "https://nekobt.to/api/torznab/api", "",
                             json.dumps({"cats": [5070, 2000], "tvdb": True})))
             self.c.execute("INSERT INTO settings VALUES('seeded','1')")
+        if nyaa:                       # once, so removing it in Settings sticks
+            if not self.c.execute("SELECT 1 FROM indexers WHERE url LIKE '%//nyaa.si%'").fetchone():
+                self.c.execute("INSERT INTO indexers(name,url,apikey,caps) VALUES(?,?,?,?)",
+                               ("Nyaa", "https://nyaa.si/", "", json.dumps({"cats": [5070, 2000], "tvdb": False})))
+            self.c.execute("PRAGMA user_version=3")
 
     def all(self, sql, *a):
         return [dict(r) for r in self.c.execute(sql, a)]

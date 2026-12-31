@@ -20,7 +20,7 @@ from .browse import Browse
 from .db import DB
 from .engine import Engine, EpisodeMap, blocked_word, res_score
 from .parser import audio, has_dub, norm, parse, tidy, title_matches
-from .sources import MAL, Neko, QBit, SourceError, Torznab, TVMaze, is_neko
+from .sources import MAL, Neko, QBit, SourceError, Torznab, TVMaze, is_neko, is_nyaa
 from .update import Updater
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -191,7 +191,8 @@ async def search(q: str, type: str = "all"):
             return []
     found, matches = await asyncio.gather(eng().sites(cats=CATS.get(type, CATS["all"]), q=q), shows())
     st, rows, seen = db().settings(), [], set()
-    for r in found:
+    # The same torrent can be on two sites: keep the listing that names its audio.
+    for r in sorted(found, key=lambda r: audio(r["title"]) is None):
         key = r["hash"] or r["link"]
         if key in seen or blocked_word(r["title"], st["skip_words"]):
             continue
@@ -384,7 +385,7 @@ async def download_action(h: str, action: str):
 
 @app.get("/api/settings")
 async def get_settings():
-    ix = [{"id": i["id"], "name": i["name"], "url": i["url"], "key": bool(i["apikey"]), "error": i["error"],
+    ix = [{"id": i["id"], "name": i["name"], "url": i["url"], "key": bool(i["apikey"]), "keyless": is_nyaa(i), "error": i["error"],
            "ping": i["ping"], "checked": i["checked"]}
           for i in db().all("SELECT * FROM indexers ORDER BY id")]
     return {"settings": db().settings(), "sites": ix}
@@ -401,7 +402,7 @@ async def put_settings(d: dict = Body()):
 
 async def check_site(ix):
     caps = await eng().tz.caps(ix)
-    await eng().tz.search({**ix, "caps": json.dumps(caps)})   # the newest releases; some sites only check the key here
+    await eng().tz.search({**ix, "caps": json.dumps(caps)}, max_age=0)   # the newest releases; some sites only check the key here
     return json.dumps(caps), eng().tz.ping[ix["url"]], time.time()
 
 

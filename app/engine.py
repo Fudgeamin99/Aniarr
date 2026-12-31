@@ -7,11 +7,13 @@ import re
 import time
 
 from .parser import has_dub, norm, parse, parse_file, title_matches
-from .sources import SourceError, aired, is_neko, magnet_info, torrent_info
+from .sources import SourceError, aired, is_neko, is_nyaa, magnet_info, torrent_info
 
 log = logging.getLogger("aniarr")
 RES = [480, 720, 1080, 2160]
 PACK_MIN = 0.8            # a pack must hold at least this share of a season's aired episodes
+NYAA_EPISODES = 10         # of those, how many Nyaa gets
+REUSE = 3 * 3600           # automatic runs may use Nyaa answers this old
 MAX_EPISODE_QUERIES = 100  # per show and run; the rest follow on the next run
 
 
@@ -84,9 +86,9 @@ class Engine:
 
     # ----- searching -----
 
-    async def sites(self, cats=None, **params):
+    async def sites(self, cats=None, skip_nyaa=False, **params):
         """Ask every site. One failing site never stops the others."""
-        ixs = self.db.all("SELECT * FROM indexers")
+        ixs = [i for i in self.db.all("SELECT * FROM indexers") if not (skip_nyaa and is_nyaa(i))]
 
         async def one(ix):
             try:
@@ -203,7 +205,10 @@ class Engine:
         def collect(results):
             for r in results:
                 key = r["hash"] or r["link"]
-                if key in pool or not self.ok(r, st, seen):
+                if key in pool:        # the same torrent on another site, which may say more about it
+                    pool[key]["dub"] |= has_dub(r["title"])
+                    continue
+                if not self.ok(r, st, seen):
                     continue
                 rel = parse(r["title"])
                 if not r.get("trusted") and not title_matches(rel, names):
@@ -224,13 +229,13 @@ class Engine:
         if any(em.season(s) and em.season(s) <= need for s in show["seasons"]):
             self.status(sid, "Looking for season packs")
         for n in ask:
-            collect(await self.sites(cats=[5000], q=n))
+            collect(await self.sites(cats=[5000], q=n, max_age=REUSE))
         for s in sorted({s for s, _ in need}):
             collect(await self.by_tvdb(show["data"].get("tvdb"), s))
             if want_dub:
                 collect(await self.by_tvdb(show["data"].get("tvdb"), s, audio_lang="en"))
             for n in ask[:2]:
-                collect(await self.sites(cats=[5000], q=f"{n} S{s:02d}"))
+                collect(await self.sites(cats=[5000], q=f"{n} S{s:02d}", max_age=REUSE))
         first, now = show["first_search"], time.time()
         for s in show["seasons"]:
             first.setdefault(str(s), now)
@@ -275,9 +280,10 @@ class Engine:
                     return [r for r in usable() if ep in r["cov"]]
                 if not cands() and ep not in asked and len(asked) < MAX_EPISODE_QUERIES:
                     asked.add(ep)
-                    collect(await self.sites(cats=[5000], q=f"{ask[0]} S{ep[0]:02d}E{ep[1]:02d}"))
+                    more = {"max_age": REUSE, "skip_nyaa": len(asked) > NYAA_EPISODES}
+                    collect(await self.sites(cats=[5000], q=f"{ask[0]} S{ep[0]:02d}E{ep[1]:02d}", **more))
                     if not cands() and ep in back:
-                        collect(await self.sites(cats=[5070], q=f"{ask[0]} {back[ep]:02d}"))
+                        collect(await self.sites(cats=[5070], q=f"{ask[0]} {back[ep]:02d}", **more))
                 if cands():
                     ranked = rank(cands(), todo)
                     got = await self._take(ranked, show, todo, want_dub)

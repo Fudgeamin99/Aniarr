@@ -116,6 +116,7 @@ def rig(tmp_path, releases, data, seasons, **settings):
                         f'<torznab:attr name="seeders" value="{s}"/></item>' for t, s in rows)
         return httpx.Response(200, text=f'<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>{items}</channel></rss>')
     db = DB(tmp_path / "t.db")
+    db.run("DELETE FROM indexers WHERE name='Nyaa'")
     db.save_settings(settings)
     db.run("INSERT INTO shows(id,name,data,seasons,refreshed) VALUES(1,?,?,?,9e12)", data["name"], json.dumps(data), json.dumps(seasons))
     tz = Torznab(httpx.MockTransport(site))
@@ -338,3 +339,57 @@ def test_update(tmp_path):
     st, n = run(pack(good))
     assert st["latest"] == 9 and not st["image"] and n == 9
     assert (tmp_path / "update" / "9" / "app" / "main.py").read_text() == "new"
+
+
+def nyaa_feed(*rows):
+    items = "".join(f"<item><title>{t}</title><link>https://nyaa.si/download/1.torrent</link><nyaa:seeders>{s}</nyaa:seeders>"
+                    f"<nyaa:infoHash>{hashlib.sha1(t.encode()).hexdigest()}</nyaa:infoHash><nyaa:size>1.5 GiB</nyaa:size></item>" for t, s in rows)
+    return f'<rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0"><channel>{items}</channel></rss>'
+
+
+def test_nyaa(tmp_path):
+    asked, status = [], [200]
+
+    def site(req):
+        asked.append(dict(req.url.params))
+        return httpx.Response(status[0], text=nyaa_feed(("[G] Moon Courier - 05 (1080p)", 7), ("Moon Courier Movie [Dual-Audio]", 3)))
+    ix = next(i for i in DB(tmp_path / "n.db").all("SELECT * FROM indexers") if i["name"] == "Nyaa")
+
+    async def go():
+        tz = Torznab(httpx.MockTransport(site))
+        rows = await tz.search(ix, cats=[5000], q='Moon - Courier (x) "y"')
+        assert asked[0]["q"] == "Moon Courier x y" and asked[0]["page"] == "rss" and asked[0]["c"] == "1_2"
+        assert (rows[0]["size"], rows[0]["seeds"], rows[0]["movie"], rows[1]["movie"]) == (1610612736, 7, False, True)
+        assert len(await tz.search(ix, cats=[2000], q="moon courier x y")) == 1
+        assert len(asked) == 1         # the second answer was a reused one
+        status[0] = 429
+        for _ in range(2):
+            with pytest.raises(SourceError):
+                await tz.search(ix, q="other")
+        assert len(asked) == 2         # turned away once, then left alone
+    asyncio.run(go())
+
+
+def test_nyaa_is_added_once(tmp_path):
+    db = DB(tmp_path / "o.db")
+    assert [i["name"] for i in db.all("SELECT * FROM indexers")] == ["nekoBT", "Nyaa"]
+    db.run("DELETE FROM indexers WHERE name='Nyaa'")
+    assert len(DB(tmp_path / "o.db").all("SELECT * FROM indexers")) == 1
+
+
+def test_few_episode_questions_for_nyaa(tmp_path):
+    asked = []
+    e, db, qb, h = rig(tmp_path, [], show_data(30), [1])
+    db.run("INSERT INTO indexers(name,url,apikey,caps) VALUES('Nyaa','https://nyaa.si/','','{}')")
+
+    def site(req):
+        if req.url.host == "nyaa.si":
+            asked.append(req.url.params["q"])
+            return httpx.Response(200, text=nyaa_feed())
+        return httpx.Response(200, text="<rss><channel/></rss>")
+    e.tz = Torznab(httpx.MockTransport(site))
+    asyncio.run(e.run_show(1))
+    n = len(asked)
+    assert n == 2 + 2 * 10
+    asyncio.run(e.run_show(1))
+    assert len(asked) == n

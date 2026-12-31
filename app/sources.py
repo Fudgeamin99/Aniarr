@@ -89,6 +89,10 @@ def is_neko(ix):
     return (urlsplit(ix["url"]).hostname or "").endswith("nekobt.to")
 
 
+def is_nyaa(ix):
+    return (urlsplit(ix["url"]).hostname or "").removeprefix("www.") == "nyaa.si"
+
+
 # ---------- nekoBT's own API: what is on the site, with artwork ----------
 
 class Neko:
@@ -190,12 +194,14 @@ class Torznab:
         self.last = {}
         self.locks = {}
         self.ping = {}                 # milliseconds, by address
+        self.nyaa = {}                 # recent Nyaa answers: search words -> (time, releases)
+        self.nyaa_rest = 0             # leave Nyaa alone until then
 
     async def _get(self, ix, params):
         # One request a second per site, so a big show does not hammer anyone.
         lock = self.locks.setdefault(ix["url"], asyncio.Lock())
         async with lock:
-            wait = self.last.get(ix["url"], 0) + 1 - time.monotonic()
+            wait = self.last.get(ix["url"], 0) + (3 if is_nyaa(ix) else 1) - time.monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
             self.last[ix["url"]] = time.monotonic()
@@ -209,6 +215,9 @@ class Torznab:
             except httpx.HTTPError as e:
                 raise SourceError(f"Could not reach the site ({type(e).__name__}).")
         self.ping[ix["url"]] = round((time.monotonic() - began) * 1000)
+        if is_nyaa(ix) and r.status_code in (403, 429):
+            self.nyaa_rest = time.time() + 3600
+            raise SourceError("Nyaa turned the request away. Aniarr leaves it alone for an hour.")
         if r.status_code in (401, 403):
             raise SourceError(f"The site refused the request ({r.status_code}). Check the API key.")
         if r.status_code == 429:
@@ -226,6 +235,8 @@ class Torznab:
         return root
 
     async def caps(self, ix):
+        if is_nyaa(ix):
+            return {"cats": [5070, 2000], "tvdb": False}
         root = await self._get(ix, {"t": "caps"})
         if root.tag != "caps":
             raise SourceError("The site did not answer with a Torznab feed.")
@@ -235,7 +246,39 @@ class Torznab:
         tvdb = tv is not None and tv.get("available") == "yes" and "tvdbid" in (tv.get("supportedParams") or "")
         return {"cats": cats, "tvdb": tvdb}
 
-    async def search(self, ix, cats=None, **params):
+    async def _nyaa(self, ix, cats, q, max_age):
+        """Nyaa has a plain feed instead of Torznab. It bans busy visitors, so answers are kept and reused."""
+        # - | ( ) and quotes are search commands there.
+        q = " ".join(re.sub(r'[|"()]|(?<!\w)-', " ", q).split())
+        at, rows = self.nyaa.get(q.lower(), (0, []))
+        if time.time() - at > max_age:
+            if time.time() < self.nyaa_rest:
+                raise SourceError("Nyaa turned the last request away. Aniarr is leaving it alone for an hour.")
+            root = await self._get({**ix, "apikey": ""}, {"page": "rss", "q": q, "c": "1_2", "f": "0", "s": "seeders", "o": "desc"})
+            if root.tag != "rss":
+                raise SourceError("Nyaa did not answer with its feed.")
+            rows = [x for x in (self._nyaa_item(i, ix) for i in root.iter("item")) if x]
+            self.nyaa[q.lower()] = (time.time(), rows)
+            while len(self.nyaa) > 500:
+                self.nyaa.pop(next(iter(self.nyaa)))
+        only_movies = cats and all(c // 1000 == 2 for c in cats)
+        return [dict(r) for r in rows if r["movie"] or not only_movies]
+
+    @staticmethod
+    def _nyaa_item(item, ix):
+        x = {el.tag.rpartition("}")[2]: (el.text or "").strip() for el in item if "nyaa" in el.tag}
+        title, link, h = (item.findtext("title") or "").strip(), (item.findtext("link") or "").strip(), x.get("infoHash", "").lower()
+        if not title or not re.match(r"(magnet:|https?://)", link) or not re.fullmatch(r"[0-9a-f]{40}", h):
+            return None
+        m = re.fullmatch(r"([\d.]+)\s*(Bytes?|[KMGT]iB)", x.get("size", ""))
+        size = int(float(m.group(1)) * 1024 ** "BKMGT".index(m.group(2)[0])) if m else 0
+        return {"title": title, "link": link, "hash": h, "site": ix["name"], "size": size,
+                "seeds": int(x["seeders"]) if x.get("seeders", "").isdigit() else None, "anime": True,
+                "movie": bool(re.search(r"\b(movie|film|gekijou?ban)\b", title, re.I)) and not re.search(r"\bS\d+|\bseason", title, re.I)}
+
+    async def search(self, ix, cats=None, max_age=300, **params):
+        if is_nyaa(ix):
+            return await self._nyaa(ix, cats, params.get("q", ""), max_age)
         have = json.loads(ix["caps"] or "{}").get("cats") or []
         if cats:
             use = [c for c in have if any(c == w or (w % 1000 == 0 and c // 1000 == w // 1000) for w in cats)]

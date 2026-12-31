@@ -375,14 +375,14 @@ async function settingsPage() {
     const key = h("input", { type: "password", class: "grow", "aria-label": "API key for " + i.name, placeholder: i.key ? "API key saved" : "API key, if you have one", autocomplete: "off" });
     return h("div", { class: "box stack" },
       h("div", {}, h("strong", {}, i.name), h("div", { class: "soft small" }, i.url), siteState(i)),
-      h("div", { class: "row" }, key,
+      h("div", { class: "row" }, !i.keyless && key,
         h("button", { onclick: act(async (b) => {
           const line = b.closest(".box").querySelector(".state");
           line.className = "state soft"; line.textContent = "Testing…";
           try { const r = await api("sites/" + i.id, "POST", { apikey: key.value || null }); if (key.value) { key.value = ""; key.placeholder = "API key saved"; }
             line.replaceWith(siteState({ ping: r.ping, checked: Date.now() / 1000 }));
           } catch (e) { line.replaceWith(siteState({ error: e.message })); }
-        }) }, "Save and test"),
+        }) }, i.keyless ? "Test" : "Save and test"),
         h("button", { onclick: act(async () => { if (confirm("Remove " + i.name + "?")) { await api("sites/" + i.id, "DELETE"); route(); } }) }, "Remove")));
   };
   main.replaceChildren(h("div", { class: "cols" },
