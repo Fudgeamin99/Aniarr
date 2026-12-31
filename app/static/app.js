@@ -353,6 +353,81 @@ function removeDialog(t, post) {
   dlg.showModal();
 }
 
+// ---------- space ----------
+
+async function spacePage() {
+  const mine = page;
+  const now = h("div", { class: "stack" }), list = h("div", {}), done = h("div", { class: "stack" });
+  const open = new Set(), picked = new Set();       // nothing is picked until the user does it
+  let shown = 20, d, drawn = "";
+  async function refresh() {
+    const x = await api("space?" + new URLSearchParams([...open].map((p) => ["open", p])));
+    if (mine !== page) return;
+    d = x;
+    draw();
+  }
+  const send = (path, body) => api("space/" + path, "POST", body || {}).then(refresh);
+  const bar = h("div", {}), job = h("p", {}), stop = h("button", { onclick: act(() => send("cancel")) }, "Stop converting");
+  const work = h("div", { class: "box stack", hidden: true }, job, h("div", { class: "bar", role: "progressbar", "aria-label": "Converting", "aria-valuemin": 0, "aria-valuemax": 100 }, bar), h("div", {}, stop));
+  const sum = h("p", { class: "soft" });
+  now.append(sum, work);
+  function draw() {
+    sum.textContent = [d.saved > 0 ? "Saved " + size(d.saved) + " on " + plural(d.converted, "file") : "", size(d.free) + " free", d.scanning ? "Looking through your files…" : ""].filter(Boolean).join(". ").replace("….", "…");
+    work.hidden = !d.current && !d.queued;
+    if (d.current) {
+      const p = Math.floor(d.current.part * 100);
+      job.textContent = "Converting " + d.current.name + ": " + p + "%" + (d.current.left ? ", " + time(d.current.left) : "") + (d.queued ? ". " + d.queued + " more to go" : "") + ". Using the " + (d.current.with === "cpu" ? "processor" : "graphics chip") + ".";
+      bar.style.width = p + "%";
+      bar.parentNode.setAttribute("aria-valuenow", p);
+    } else job.textContent = plural(d.queued, "file") + " waiting";
+    const key = JSON.stringify([d.folders, d.recent, d.kept, shown, d.scanning]);
+    if (key === drawn) return;
+    drawn = key;
+    const focus = document.activeElement?.dataset?.key;
+    list.replaceChildren(...d.folders.slice(0, shown).map(folder),
+      h("div", {}, d.folders.length > shown && h("button", { onclick: () => { shown += 20; draw(); } }, "Show more")));
+    if (focus) [...list.querySelectorAll("[data-key]")].find((x) => x.dataset.key === focus)?.focus({ preventScroll: true });
+    if (!d.folders.length) list.replaceChildren(h("p", { class: "soft" }, d.scanning ? "Looking through your files…" : "No videos found in your downloads folder."));
+    done.replaceChildren(...(d.recent.length ? [h("h2", {}, "Converted"),
+      d.kept.files ? h("div", { class: "row" }, h("p", { class: "grow soft" }, "The originals still take up " + size(d.kept.size) + ". They are deleted " + (d.keep_days ? plural(d.keep_days, "day") + " after converting." : "soon.")),
+        h("button", { class: "bad", onclick: act(async () => { if (confirm("Delete all " + d.kept.files + " originals now? This cannot be undone.")) await send("drop"); }) }, "Delete originals now")) : null,
+      ...d.recent.map((r) => h("div", { class: "row" }, h("span", { class: "grow" }, r.name, h("span", { class: "soft" }, " went from " + size(r.before) + " to " + size(r.after))),
+        r.kept && h("button", { onclick: act(async () => { await send("restore", { path: r.path }); toast("The original is back."); }) }, "Put original back")))].filter(Boolean) : []));
+  }
+  function folder(f) {
+    const isOpen = open.has(f.path);
+    const pickable = f.files.filter((x) => x.state === "can" || x.state === "failed");
+    const chosen = pickable.filter((x) => picked.has(x.path));
+    const redraw = () => { drawn = ""; draw(); };
+    return h("article", { class: "item" }, h("div", { class: "row" },
+      h("div", { class: "grow" }, h("strong", {}, f.name),
+        h("div", { class: "soft" }, size(f.size) + " in " + plural(f.count, "file") + ", " + size(f.size / f.count) + (f.count > 1 ? " each" : "")),
+        h("div", { class: "soft small" }, [f.wait ? f.wait + " waiting or converting" : "", f.can ? plural(f.can, "file") + " could be smaller" : "Nothing to gain here"].filter(Boolean).join(", "))),
+      h("button", { "data-key": "open:" + f.path, "aria-expanded": String(isOpen), onclick: act(async () => { isOpen ? open.delete(f.path) : open.add(f.path); drawn = ""; await refresh(); }) }, isOpen ? "Hide files" : "Choose files")),
+    isOpen && h("div", { class: "files" }, f.files.map((x) => {
+      const can = x.state === "can" || x.state === "failed";
+      const facts = [size(x.size), x.height ? x.height + "p" : "", { h264: "H.264", hevc: "H.265", av1: "AV1", mpeg2video: "MPEG-2", vc1: "VC-1" }[x.codec] || x.codec, x.sound.join(" and ")].filter(Boolean).join(", ");
+      return h("label", { class: "file" + (can ? "" : " soft") }, h("input", { type: "checkbox", "data-key": x.path, disabled: !can, checked: can && picked.has(x.path), onchange: (e) => { e.target.checked ? picked.add(x.path) : picked.delete(x.path); redraw(); } }),
+        h("span", { class: "grow" }, x.name, h("div", { class: "small " + (x.state === "failed" ? "bad" : "soft") }, facts + (x.note ? ". " + x.note[0].toUpperCase() + x.note.slice(1) : ""))));
+    }), pickable.length ? h("div", { class: "row" },
+      h("button", { class: "main", disabled: !chosen.length, "data-key": "go:" + f.path, onclick: () => convertDialog(chosen) }, chosen.length ? "Make " + plural(chosen.length, "file") + " smaller (" + size(chosen.reduce((n, x) => n + x.size, 0)) + ")" : "Pick files to make smaller"),
+      pickable.length > 1 && h("button", { "data-key": "all:" + f.path, onclick: () => { const all = chosen.length === pickable.length; pickable.forEach((x) => all ? picked.delete(x.path) : picked.add(x.path)); redraw(); } }, chosen.length === pickable.length ? "Clear" : "Select all " + pickable.length)) : null));
+  }
+  function convertDialog(files) {
+    const dlg = h("dialog", { "aria-labelledby": "ct", onclose: () => dlg.remove() }, h("div", { class: "stack" },
+      h("h2", { id: "ct" }, "Make " + plural(files.length, "file") + " smaller?"), h("p", {}, files.slice(0, 3).map((x) => x.name).join(", ") + (files.length > 3 ? " and " + (files.length - 3) + " more" : "")),
+      h("p", { class: "soft" }, "The picture is converted to H.265. Surround sound, all languages and all subtitles stay."),
+      h("p", { class: "soft" }, "If a file is still being shared, sharing stops for its whole torrent. " + (d.keep_days ? "Originals are kept for " + plural(d.keep_days, "day") + ", so the space comes free after that." : "Originals are deleted as soon as the new file passes its checks.")),
+      h("div", { class: "row" }, h("button", { class: "main", onclick: act(async () => { await send("convert", { paths: files.map((x) => x.path) }); files.forEach((x) => picked.delete(x.path)); dlg.close(); }) }, "Convert"),
+        h("button", { onclick: () => dlg.close() }, "Go back"))));
+    document.body.append(dlg);
+    dlg.showModal();
+  }
+  main.replaceChildren(h("h1", {}, "Space"), now, h("section", { class: "stack" }, h("h2", {}, "Biggest folders"), list), done);
+  await refresh();
+  poll(refresh, 2500);
+}
+
 // ---------- settings ----------
 
 function siteState(i) {
@@ -402,6 +477,8 @@ async function settingsPage() {
     } }, h("h1", {}, "Picking releases"),
       pick("resolution", "Quality", [[0, "Highest available"], [1080, "Up to 1080p"], [720, "Up to 720p"]]),
       h("p", { class: "soft small" }, "It takes the best quality it can find and goes down one step at a time until something turns up."),
+      pick("small", "File size", [[1, "Prefer smaller files"], [0, "No preference"]]),
+      h("p", { class: "soft small" }, "At the same quality, it picks H.265 and AV1 releases and avoids oversized disc copies."),
       pick("dub", "Anime audio", [[1, "English dub first, then Japanese"], [0, "No preference"]]),
       h("p", { class: "soft small" }, "English comes before quality: a 1080p dub wins over a 2160p Japanese release."),
       text("min_seeds", "Fewest seeds to accept", { type: "number", min: 0, value: s.min_seeds }),
@@ -409,6 +486,9 @@ async function settingsPage() {
       pick("interval_minutes", "Check for missing episodes every", [[30, "30 minutes"], [120, "2 hours"], [720, "12 hours"]]),
       pick("stall_hours", "Swap a download that never starts after", [[6, "6 hours"], [24, "1 day"], [72, "3 days"], [0, "Never"]]),
       text("skip_words", "Skip releases containing", { value: s.skip_words }),
+      h("h2", {}, "Making files smaller"),
+      pick("convert_quality", "Picture", [[1, "Best looking"], [2, "Balanced"], [3, "Smallest"]]),
+      pick("keep_days", "Keep originals", [[0, "Delete right away"], [1, "1 day"], [7, "7 days"], [30, "30 days"]]),
       h("div", {}, h("button", { class: "main" }, "Save"))),
     updateBox()));
 }
@@ -465,7 +545,7 @@ async function route() {
   document.querySelectorAll("nav a").forEach((a) => {
     if (a.hash.slice(1) === (name === "show" ? "shows" : name === "media" ? "search" : name)) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   });
-  try { await ({ search: searchPage, shows: showsPage, show: showPage, media: mediaPage, downloads: downloadsPage, settings: settingsPage }[name] || searchPage)(arg); }
+  try { await ({ search: searchPage, shows: showsPage, show: showPage, media: mediaPage, downloads: downloadsPage, space: spacePage, settings: settingsPage }[name] || searchPage)(arg); }
   catch (e) { if (mine === page) main.replaceChildren(h("p", { class: "bad" }, e.message), h("div", {}, h("button", { onclick: route }, "Try again"))); }
 }
 // The name in the corner, or Search when already there, leads back to the cards.

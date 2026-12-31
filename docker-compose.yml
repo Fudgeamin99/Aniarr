@@ -17,3 +17,6 @@ services:
     volumes:
       - ./config:/config
       - ${DOWNLOADS:-./downloads}:/downloads
+    # Intel or AMD graphics make converting much faster. Remove the # if your machine has /dev/dri.
+    # devices:
+    #   - /dev/dri:/dev/dri

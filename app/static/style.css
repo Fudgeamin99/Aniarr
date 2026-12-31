@@ -59,6 +59,10 @@ tbody th { overflow-wrap: anywhere; font-weight: 500; }
 .bar { height: 8px; background: var(--fill); border-radius: 4px; overflow: hidden; }
 .bar > div { height: 100%; background: var(--blue); }
 .item { padding: 18px 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; }
+.files { display: flex; flex-direction: column; padding-left: 4px; }
+.file { display: flex; align-items: center; gap: 14px; min-height: 52px; padding: 6px 0; border-top: 1px solid var(--line); }
+.file input { flex: none; }
+.files > .row { padding-top: 14px; border-top: 1px solid var(--line); }
 .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 48px; align-items: start; }
 .top { align-items: flex-start; gap: 20px; }
 .about { max-width: 68ch; white-space: pre-line; }

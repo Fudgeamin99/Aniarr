@@ -35,6 +35,14 @@ def res_score(found, limit):
     return near(found) + 1
 
 
+def leanness(title, size=0, episodes=0):
+    """2: an efficient format, 1: ordinary, 0: needlessly big (a straight disc copy, or huge episodes)."""
+    limit = 7e9 if (parse(title).resolution or 0) > 1200 else 2.5e9
+    if re.search(r"(?<![a-z])(bd)?remux(?![a-z])", title, re.I) or (episodes and size / episodes > limit):
+        return 0
+    return 2 if re.search(r"(?<![a-z0-9])(x265|h[ .]?265|hevc|av1)(?![a-z0-9])", title, re.I) else 1
+
+
 def blocked_word(title, words):
     for w in (w.strip() for w in words.split(",")):
         if w and re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", title, re.I):
@@ -218,8 +226,9 @@ class Engine:
                     pool[key] = {**r, "rel": rel, "cov": cov, "dub": has_dub(r["title"])}
 
         def rank(cands, target):
-            """Best first: English audio if that matters, quality, then nothing extra to download, then how much it fills, then seeds."""
-            return sorted(cands, key=lambda r: (want_dub and r["dub"], res_score(r["rel"].resolution, st["resolution"]), r["cov"] <= target,
+            """Best first: English audio if that matters, quality, less room, then nothing extra to download, then how much it fills, then seeds."""
+            return sorted(cands, key=lambda r: (want_dub and r["dub"], res_score(r["rel"].resolution, st["resolution"]),
+                                                st["small"] and leanness(r["title"], r["size"], len(r["cov"])), r["cov"] <= target,
                                                 len(r["cov"] & target), math.log2((r["seeds"] or 0) + 1)), reverse=True)
 
         def drop(ranked_hashes):

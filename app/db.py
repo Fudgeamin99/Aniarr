@@ -10,6 +10,9 @@ DEFAULTS = {
     "interval_minutes": 30,
     "stall_hours": 24,
     "dub": 1,                 # 1: anime in English first, Japanese only when there is no dub
+    "small": 1,               # 1: among equals, prefer releases that take less room
+    "convert_quality": 2,     # 1 best looking, 2 balanced, 3 smallest
+    "keep_days": 7,           # how long originals stay after converting
     "skip_words": "CAM, HDCAM, TS, HDTS, TELESYNC",
 }
 
@@ -22,6 +25,9 @@ CREATE TABLE IF NOT EXISTS grabs(hash TEXT PRIMARY KEY, title TEXT, show_id INTE
   coverage TEXT, wanted TEXT, state TEXT DEFAULT 'active', reconciled INTEGER DEFAULT 0, added REAL);
 CREATE TABLE IF NOT EXISTS blocked(hash TEXT PRIMARY KEY, title TEXT);
 CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY, data TEXT, at REAL);
+CREATE TABLE IF NOT EXISTS videos(path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, info TEXT);
+CREATE TABLE IF NOT EXISTS jobs(path TEXT PRIMARY KEY, state TEXT, note TEXT, before INTEGER, after INTEGER,
+  backup TEXT, out TEXT, at REAL);
 """
 
 
