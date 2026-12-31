@@ -5,7 +5,8 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates tini tzdata util-linux \
       python3 python3-fastapi python3-uvicorn python3-httpx \
-      qbittorrent-nox \
+      qbittorrent-nox ffmpeg \
+      $([ "$(dpkg --print-architecture)" = amd64 ] && echo intel-media-va-driver libmfx-gen1.2 mesa-va-drivers) \
  && rm -rf /var/lib/apt/lists/*
 
 COPY app /opt/aniarr/app

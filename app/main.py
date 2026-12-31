@@ -12,13 +12,14 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .browse import Browse
+from .convert import Converter
 from .db import DB
-from .engine import Engine, EpisodeMap, blocked_word, res_score
+from .engine import Engine, EpisodeMap, blocked_word, leanness, res_score
 from .parser import audio, has_dub, norm, parse, tidy, title_matches
 from .sources import MAL, Neko, QBit, SourceError, Torznab, TVMaze, is_neko, is_nyaa
 from .update import Updater
@@ -97,8 +98,9 @@ async def lifespan(app):
     app.state.engine = Engine(db, Torznab(), TVMaze(), QBit(f"http://127.0.0.1:{QB_PORT}"), DOWNLOADS)
     app.state.browse = Browse(db, Neko(), app.state.engine.tv, MAL())
     app.state.updater = Updater(CONFIG)
+    app.state.space = Converter(db, app.state.engine.qb, DOWNLOADS)
     e = app.state.engine
-    tasks = [asyncio.create_task(t) for t in (keep_qbittorrent(), e.loop_quick(), e.loop_slow())]
+    tasks = [asyncio.create_task(t) for t in (keep_qbittorrent(), e.loop_quick(), e.loop_slow(), app.state.space.loop())]
     yield
     for t in tasks:
         t.cancel()
@@ -205,7 +207,8 @@ async def search(q: str, type: str = "all"):
         dub_ok = bool(langs and "en" in langs) or not (r["anime"] and st["dub"])
         rows.append({"id": rid, "audio": "" if langs is None else "English dub" if "en" in langs else "Japanese" if "ja" in langs else "Other", "title": tidy(r["title"]), "site": r["site"], "size": r["size"], "seeds": r["seeds"], "kind": kind,
                      "resolution": rel.resolution, "seasons": sorted(rel.seasons),
-                     "_k": (dub_ok, res_score(rel.resolution, st["resolution"]), r["seeds"] or 0)})
+                     "_k": (dub_ok, res_score(rel.resolution, st["resolution"]),
+                            st["small"] and leanness(r["title"], r["size"], len(rel.episodes)), r["seeds"] or 0)})
     while len(results) > 2000:
         results.pop(next(iter(results)))
     # Dead torrents last, then English audio for anime, then quality, then seeds.
@@ -436,6 +439,37 @@ async def test_site(i: int, apikey: str | None = Body(default=None, embed=True))
 @app.delete("/api/sites/{i}")
 async def del_site(i: int):
     db().run("DELETE FROM indexers WHERE id=?", i)
+    return {"ok": True}
+
+
+# ---------- space: making files smaller ----------
+
+@app.get("/api/space")
+async def space(open: list[str] = Query(default=[])):
+    return {**app.state.space.view(set(open)), "keep_days": db().settings()["keep_days"]}
+
+
+@app.post("/api/space/convert")
+async def space_convert(paths: list[str] = Body(embed=True)):
+    app.state.space.add(paths)
+    return {"ok": True}
+
+
+@app.post("/api/space/cancel")
+async def space_cancel():
+    app.state.space.cancel()
+    return {"ok": True}
+
+
+@app.post("/api/space/restore")
+async def space_restore(path: str = Body(embed=True)):
+    app.state.space.restore(path)
+    return {"ok": True}
+
+
+@app.post("/api/space/drop")
+async def space_drop():
+    app.state.space.drop_originals()
     return {"ok": True}
 
 

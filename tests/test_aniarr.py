@@ -6,9 +6,10 @@ import re
 import httpx
 import pytest
 
+from app.convert import command, problem, worth
 from app.db import DB
 from app.browse import Browse, describe
-from app.engine import Engine, EpisodeMap, blocked_word, res_score
+from app.engine import Engine, EpisodeMap, blocked_word, leanness, res_score
 from app.parser import audio, parse, parse_file, title_matches
 from app.update import Updater
 from app.sources import MAL, Neko, SourceError, Torznab, magnet_info, torrent_info
@@ -393,3 +394,34 @@ def test_few_episode_questions_for_nyaa(tmp_path):
     assert n == 2 + 2 * 10
     asyncio.run(e.run_show(1))
     assert len(asked) == n
+
+
+def test_prefers_smaller_releases(tmp_path):
+    assert [leanness(t, s, n) for t, s, n in [("A S01 1080p BD Remux", 0, 0), ("A S01 1080p", 80e9, 12), ("A S01 1080p", 8e9, 12),
+                                              ("A S01 1080p x265", 8e9, 12), ("A S01 1080p H.265", 0, 0)]] == [0, 0, 1, 2, 2]
+    rel = [("Moon Courier S01 1080p Remux", 900), ("Moon Courier S01 1080p", 500), ("Moon Courier S01 1080p x265", 5), ("Moon Courier S01 720p x265", 5)]
+    e, db, qb, h = rig(tmp_path, rel, show_data(3), [1])
+    asyncio.run(e.run_show(1))
+    assert titles(db) == {"Moon Courier S01 1080p x265"}
+
+
+def film(**kw):
+    return {"length": 1440, "video": 0, "codec": "h264", "height": 1080, "width": 1920, "hdr": False, "transfer": "bt709", "dolby": False,
+            "interlaced": False, "audio": [{"codec": "flac", "ch": 6, "ma": False}, {"codec": "ac3", "ch": 6, "ma": False},
+                                           {"codec": "truehd", "ch": 8, "ma": False}], "subs": ["ass"], **kw}
+
+
+def test_what_is_worth_converting():
+    assert not worth(film(), 6.6e9) and worth(film(), 0.3e9) == "already small"
+    assert worth(film(codec="hevc"), 0.7e9) and not worth(film(codec="hevc"), 6e9)
+    assert worth(None, 1) and "Dolby" in worth(film(dolby=True), 6e9)
+
+
+def test_converting_keeps_surround():
+    c = " ".join(command("a.mkv", "b.mkv", film(), "cpu", 2))
+    assert "-c copy" in c and "-c:a:0 eac3 -b:a:0 640k" in c and "-c:a:1" not in c and "-c:a:2" not in c
+    ok = film(codec="hevc")
+    assert not problem(film(), ok)
+    assert "sound" in problem(film(), {**ok, "audio": ok["audio"][:2]})
+    assert "sound" in problem(film(), {**ok, "audio": [{**ok["audio"][0], "ch": 2}, *ok["audio"][1:]]})
+    assert problem(film(), {**ok, "length": 1400}) and problem(film(), {**ok, "subs": []}) and problem(film(), None)
