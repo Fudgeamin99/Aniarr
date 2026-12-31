@@ -7,9 +7,10 @@ import httpx
 import pytest
 
 from app.db import DB
-from app.engine import Engine, EpisodeMap, blocked_word
+from app.browse import Browse, describe
+from app.engine import Engine, EpisodeMap, blocked_word, res_score
 from app.parser import parse, parse_file, title_matches
-from app.sources import SourceError, Torznab, magnet_info, torrent_info
+from app.sources import MAL, Neko, SourceError, Torznab, magnet_info, torrent_info
 
 
 @pytest.mark.parametrize("name,title,seasons,eps,pack,res", [
@@ -203,3 +204,64 @@ def test_removed_is_not_downloaded_again(tmp_path):
     qb.t.clear()
     asyncio.run(e.run_show(1))
     assert not qb.t
+
+
+def test_quality_goes_down_step_by_step(tmp_path):
+    assert sorted([0, 480, 2160, 720, 1080], key=lambda r: -res_score(r, 0)) == [2160, 1080, 720, 480, 0]
+    assert sorted([2160, 480, 720, 1080], key=lambda r: -res_score(r, 1080)) == [1080, 720, 480, 2160]
+    rel = [("Moon Courier S01 720p", 900), ("Moon Courier S01-S02 2160p", 1), ("Moon Courier S01 1080p", 500)]
+    e, db, qb, h = rig(tmp_path, rel, show_data(3, 3), [1])
+    asyncio.run(e.run_show(1))
+    assert titles(db) == {"Moon Courier S01-S02 2160p"}
+
+
+def test_old_database_is_upgraded(tmp_path):
+    import sqlite3
+    from app.db import SCHEMA
+    c = sqlite3.connect(tmp_path / "o.db")
+    c.executescript(SCHEMA + "INSERT INTO settings VALUES('seeded','1'),('resolution','1080'),('min_seeds','3');"
+                    "INSERT INTO indexers(name,url,apikey,caps) VALUES('nekoBT','https://nekobt.to/api/torznab/api','k','{}');")
+    c.close()
+    for _ in range(2):
+        db = DB(tmp_path / "o.db")
+        assert db.settings()["resolution"] == 0 and db.settings()["min_seeds"] == 3
+        assert db.one("SELECT * FROM indexers")["apikey"] == "k"
+    db.save_settings({"resolution": 720})
+    assert DB(tmp_path / "o.db").settings()["resolution"] == 720
+
+
+def test_browse(tmp_path):
+    asked = []
+
+    def mal(req):
+        return httpx.Response(200, json={"data": [{"type": "TV", "titles": [{"title": "Moon Courier"}], "score": 8.1,
+                              "synopsis": "A story. [Written by MAL Rewrite]", "url": "https://myanimelist.net/anime/1",
+                              "images": {"jpg": {"large_image_url": "https://cdn.myanimelist.net/a.jpg"}}}]})
+
+    def site(req):
+        asked.append(str(req.url))
+        if "/torrents/search" in req.url.path:
+            o = int(req.url.params["offset"])
+            ids = ["s1", "s1", None, "m2"] if o == 0 else ["s3", "s1"]
+            return httpx.Response(200, json={"error": False, "data": {"more": o == 0, "results": [
+                {"media_id": i, "title": "[G] Moon Courier S01E05 1080p"} for i in ids]}})
+        if req.url.path.endswith("m2"):
+            return httpx.Response(500, text="oops")
+        return httpx.Response(200, json={"error": False, "data": {"title": "Moon Courier", "year": 2020, "tvdbId": 5,
+                              "banner_url": "https://evil.example/x.jpg" if req.url.path.endswith("s3") else "https://artworks.thetvdb.com/p.jpg"}})
+
+    async def go():
+        b = Browse(DB(tmp_path / "b.db"), Neko(httpx.MockTransport(site)), None, MAL(httpx.MockTransport(mal)))
+        first = await b.cards("new", 3)
+        assert [c["id"] for c in first["items"]] == ["s1", "m2", "s3"] and all(c["pending"] for c in first["items"])
+        await b.worker
+        got = (await b.cards("new", 3))["items"]
+        assert [c["pending"] for c in got] == [False] * 3
+        assert [c["image"] for c in got] == ["https://artworks.thetvdb.com/p.jpg", "", "https://cdn.myanimelist.net/a.jpg"]
+        assert got[0]["note"] == "Season 1, episode 5, 1080p"
+        assert len(asked) == 5
+        show = {"name": "Moon Courier", "image": "x", "text": "t", "genres": [], "anime": True}
+        assert (await b.about(show))["text"] == "A story."
+        assert (await b.about({**show, "anime": False}))["text"] == "t"
+    asyncio.run(go())
+    assert describe("Moon Courier S01-S03 2160p") == "Season 1-3 pack, 2160p"

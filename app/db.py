@@ -4,7 +4,7 @@ import sqlite3
 import time
 
 DEFAULTS = {
-    "resolution": 1080,
+    "resolution": 0,          # 0: the highest there is
     "min_seeds": 1,
     "pack_wait_hours": 0,
     "interval_minutes": 30,
@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS shows(id INTEGER PRIMARY KEY, name TEXT, data TEXT, s
 CREATE TABLE IF NOT EXISTS grabs(hash TEXT PRIMARY KEY, title TEXT, show_id INTEGER, kind TEXT, season INTEGER,
   coverage TEXT, wanted TEXT, state TEXT DEFAULT 'active', reconciled INTEGER DEFAULT 0, added REAL);
 CREATE TABLE IF NOT EXISTS blocked(hash TEXT PRIMARY KEY, title TEXT);
+CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY, data TEXT, at REAL);
 """
 
 
@@ -29,6 +30,12 @@ class DB:
         self.c.row_factory = sqlite3.Row
         self.c.execute("PRAGMA journal_mode=WAL")
         self.c.executescript(SCHEMA)
+        if self.c.execute("PRAGMA user_version").fetchone()[0] < 1:
+            self.c.execute("ALTER TABLE indexers ADD COLUMN ping INTEGER")
+            self.c.execute("ALTER TABLE indexers ADD COLUMN checked REAL")
+            # "Highest available" is new. Older installs switch to it once.
+            self.c.execute("DELETE FROM settings WHERE k='resolution'")
+            self.c.execute("PRAGMA user_version=1")
         if not self.c.execute("SELECT 1 FROM settings WHERE k='seeded'").fetchone():
             # nekoBT answers without a key; one can be added in Settings.
             self.c.execute("INSERT INTO indexers(name,url,apikey,caps) VALUES(?,?,?,?)",

@@ -7,12 +7,12 @@ import re
 import time
 
 from .parser import norm, parse, parse_file, title_matches
-from .sources import SourceError, aired, magnet_info, torrent_info
+from .sources import SourceError, aired, is_neko, magnet_info, torrent_info
 
 log = logging.getLogger("aniarr")
 RES = [480, 720, 1080, 2160]
 PACK_MIN = 0.8            # a pack must hold at least this share of a season's aired episodes
-MAX_EPISODE_QUERIES = 25  # per show and run; the rest follow on the next run
+MAX_EPISODE_QUERIES = 100  # per show and run; the rest follow on the next run
 
 
 def safe_name(s):
@@ -20,11 +20,17 @@ def safe_name(s):
     return re.sub(r"\s+", " ", s).strip(" .")[:120] or "Unknown"
 
 
-def res_score(found, pref):
+def res_score(found, limit):
+    """Higher is better. The best quality wins, then the next one down, and so on.
+
+    With a limit (such as 1080), anything above it is a last resort.
+    """
     if not found:
         return 0.5
     near = lambda r: min(range(len(RES)), key=lambda i: abs(RES[i] - r))
-    return 3 - abs(near(found) - near(pref))
+    if limit and near(found) > near(limit):
+        return 0.25
+    return near(found) + 1
 
 
 def blocked_word(title, words):
@@ -97,7 +103,7 @@ class Engine:
         for ix in self.db.all("SELECT * FROM indexers"):
             if tvdb and json.loads(ix["caps"] or "{}").get("tvdb"):
                 try:
-                    for r in await self.tz.search(ix, t="tvsearch", tvdbid=tvdb, season=season):
+                    for r in await self.tz.search(ix, t="search" if is_neko(ix) else "tvsearch", tvdbid=tvdb, season=season):
                         out.append({**r, "trusted": True})   # the site matched the show for us
                 except SourceError as e:
                     self.db.run("UPDATE indexers SET error=? WHERE id=?", str(e), ix["id"])
@@ -206,8 +212,8 @@ class Engine:
                     pool[key] = {**r, "rel": rel, "cov": cov}
 
         def rank(cands, target):
-            """Best first: nothing extra to download, then quality, then how much it fills, then seeds."""
-            return sorted(cands, key=lambda r: (r["cov"] <= target, res_score(r["rel"].resolution, st["resolution"]),
+            """Best first: quality, then nothing extra to download, then how much it fills, then seeds."""
+            return sorted(cands, key=lambda r: (res_score(r["rel"].resolution, st["resolution"]), r["cov"] <= target,
                                                 len(r["cov"] & target), math.log2((r["seeds"] or 0) + 1)), reverse=True)
 
         def drop(ranked_hashes):

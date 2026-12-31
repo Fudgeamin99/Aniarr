@@ -61,7 +61,17 @@ Every push to `main` runs the tests and publishes `ghcr.io/fudgeamin99/aniarr:la
 
 GitHub makes the first image private. To let others pull it, open the package from your GitHub profile, go to Package settings and change the visibility to Public.
 
+## Browse
+
+The home page shows what is on nekoBT now, newest or most shared first. Pick a card to choose its seasons. Movies open a search instead.
+
+## Speed
+
+There are no speed limits and no limit on how many downloads run at once. What you get depends on who is sharing, your disks and your network port. A hard drive writes about 150 to 250 MB/s, and a 1 gigabit port tops out near 115 MB/s. Forward `BT_PORT` (TCP and UDP) on your router: the Downloads page says so if it is not reachable.
+
 ## How it picks
+
+It takes the highest quality it can find, then goes down one step at a time. You can set a ceiling in Settings.
 
 1. It looks for a pack for every season you selected that has nothing yet. A pack must hold at least 80% of the season's aired episodes.
 2. Then it gets the missing episodes one by one. If only a pack has them, it downloads just the files you need.
@@ -82,6 +92,7 @@ nekoBT only covers anime. For other TV and movies, add any site with a Torznab a
 
 ## Good to know
 
+- Covers, descriptions and scores for anime come from MyAnimeList (through Jikan). Other shows use TVmaze.
 - Episode lists come from TVmaze. If a site numbers seasons differently, some episodes may show as missing. You can still download them from Search.
 - If a show is not found on a site, add its other name (such as the Japanese title) on the show's page.
 - The page uses plain HTTP. Keep it on your home network, or put it behind an HTTPS proxy.

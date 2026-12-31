@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import hashlib
+import html
 import json
 import os
 import re
@@ -11,6 +12,8 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
+
+from .parser import norm
 
 UA = {"User-Agent": "Aniarr/1.0"}
 
@@ -82,6 +85,103 @@ def magnet_info(uri: str):
     raise SourceError("That is not a valid magnet link.")
 
 
+def is_neko(ix):
+    return (urlsplit(ix["url"]).hostname or "").endswith("nekobt.to")
+
+
+# ---------- nekoBT's own API: what is on the site, with artwork ----------
+
+class Neko:
+    BASE = os.environ.get("NEKO_URL", "https://nekobt.to/api/v1")
+    IMAGES = ("artworks.thetvdb.com", "image.tmdb.org", "s4.anilist.co")
+
+    def __init__(self, transport=None):
+        self.http = httpx.AsyncClient(timeout=20, headers=UA, transport=transport)
+        self.lock = asyncio.Lock()
+        self.last = 0
+
+    async def _get(self, path, **params):
+        async with self.lock:          # the site does not publish its limits, so go easy
+            wait = self.last + 0.4 - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self.last = time.monotonic()
+            try:
+                r = await self.http.get(self.BASE + path, params=params, follow_redirects=True)
+            except httpx.HTTPError as e:
+                raise SourceError(f"Could not reach nekoBT ({type(e).__name__}).")
+        if r.status_code == 429:
+            raise SourceError("nekoBT says there were too many requests. Try again in a minute.")
+        try:
+            d = r.json()
+        except ValueError:
+            d = None
+        if r.status_code != 200 or not isinstance(d, dict) or d.get("error"):
+            raise SourceError(f"nekoBT could not show its library (answer {r.status_code}).")
+        return d.get("data") or {}
+
+    async def torrents(self, sort, offset):
+        """(releases, whether there are more)"""
+        d = await self._get("/torrents/search", sort_by=sort, limit=100, offset=offset)
+        rows = [{"media": str(t["media_id"]), "title": t.get("auto_title") or t.get("title") or ""}
+                for t in d.get("results") or [] if t.get("media_id")]
+        return rows, bool(d.get("more"))
+
+    async def media(self, mid):
+        d = await self._get("/media/" + mid)
+        d = d.get("media") or d
+        ani = d.get("anilist") if isinstance(d.get("anilist"), dict) else {}
+        art = [d.get("banner_url"), ani.get("cover_image")]
+        for u in list(art):
+            if isinstance(u, dict):    # AniList lists several sizes
+                art += [u.get("large"), u.get("medium")]
+        img = next((u for u in art if isinstance(u, str) and u.startswith("https://") and urlsplit(u).hostname in self.IMAGES), "")
+        return {"title": str(d.get("title") or ""), "year": d.get("year") or "", "tvdb": d.get("tvdbId"), "image": img,
+                "text": str(d.get("overview") or "")}
+
+
+# ---------- MyAnimeList, through the keyless Jikan service ----------
+
+class MAL:
+    BASE = os.environ.get("JIKAN_URL", "https://api.jikan.moe/v4")
+    IMAGES = ("cdn.myanimelist.net",)
+
+    def __init__(self, transport=None):
+        self.http = httpx.AsyncClient(timeout=20, headers=UA, transport=transport)
+        self.lock = asyncio.Lock()
+        self.last = 0
+
+    async def find(self, names):
+        """Cover, description and score of the anime with one of these names, or None."""
+        wanted = {norm(n) for n in names if norm(n)}
+        async with self.lock:          # 60 requests a minute are allowed
+            wait = self.last + 1.1 - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self.last = time.monotonic()
+            try:
+                r = await self.http.get(self.BASE + "/anime", params={"q": names[0], "limit": 10}, follow_redirects=True)
+            except httpx.HTTPError as e:
+                raise SourceError(f"Could not reach MyAnimeList ({type(e).__name__}).")
+        if r.status_code != 200:
+            raise SourceError(f"MyAnimeList answered with error {r.status_code}.")
+        try:
+            rows = r.json()["data"]
+        except (ValueError, KeyError, TypeError):
+            raise SourceError("MyAnimeList sent an answer that could not be read.")
+        hits = [a for a in rows if any(norm(t.get("title") or "") in wanted for t in a.get("titles") or [])]
+        if not hits:
+            return None
+        a = next((x for x in hits if x.get("type") == "TV"), hits[0])   # not the special of the same name
+        jpg = (a.get("images") or {}).get("jpg") or {}
+        img = jpg.get("large_image_url") or jpg.get("image_url") or ""
+        url = a.get("url") or ""
+        return {"image": img if urlsplit(img).hostname in self.IMAGES else "",
+                "text": re.sub(r"\s*[\[(](?:Written by|Source:)[^\])]*[\])]\s*$", "", a.get("synopsis") or "").strip(),
+                "score": a.get("score"), "genres": [g["name"] for g in a.get("genres") or []][:4],
+                "url": url if url.startswith("https://myanimelist.net/") else "", "source": "MyAnimeList"}
+
+
 # ---------- Torznab ----------
 
 class Torznab:
@@ -89,6 +189,7 @@ class Torznab:
         self.http = httpx.AsyncClient(timeout=30, headers=UA, transport=transport)
         self.last = {}
         self.locks = {}
+        self.ping = {}                 # milliseconds, by address
 
     async def _get(self, ix, params):
         # One request a second per site, so a big show does not hammer anyone.
@@ -100,12 +201,14 @@ class Torznab:
             self.last[ix["url"]] = time.monotonic()
             if ix.get("apikey"):
                 params = {**params, "apikey": ix["apikey"]}
+            began = time.monotonic()
             try:
                 r = await self.http.get(ix["url"], params=params, follow_redirects=True)
             except httpx.InvalidURL:
                 raise SourceError("That address is not valid.")
             except httpx.HTTPError as e:
                 raise SourceError(f"Could not reach the site ({type(e).__name__}).")
+        self.ping[ix["url"]] = round((time.monotonic() - began) * 1000)
         if r.status_code in (401, 403):
             raise SourceError(f"The site refused the request ({r.status_code}). Check the API key.")
         if r.status_code == 429:
@@ -223,10 +326,20 @@ class TVMaze:
     def _brief(s):
         return {"id": s["id"], "name": s["name"], "year": (s.get("premiered") or "")[:4],
                 "ended": s.get("status") == "Ended", "image": (s.get("image") or {}).get("medium") or "",
-                "tvdb": (s.get("externals") or {}).get("thetvdb"), "url": s.get("url") or ""}
+                "tvdb": (s.get("externals") or {}).get("thetvdb"), "url": s.get("url") or "",
+                "text": html.unescape(re.sub(r"<[^>]+>", "", s.get("summary") or "")).strip(), "genres": (s.get("genres") or [])[:4],
+                "anime": s.get("type") == "Animation" and s.get("language") == "Japanese"}
 
     async def find(self, q):
         return [self._brief(x["show"]) for x in (await self._get("/search/shows", q=q))[:4]]
+
+    async def by_tvdb(self, tvdb):
+        """TVmaze's id for a TheTVDB id, or None."""
+        try:
+            r = await self.http.get(self.BASE + "/lookup/shows", params={"thetvdb": tvdb}, follow_redirects=True)
+            return r.json()["id"] if r.status_code == 200 else None
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return None
 
     async def show(self, sid):
         s, eps, akas = await asyncio.gather(
@@ -270,6 +383,14 @@ class QBit:
     async def version(self):
         r = await self._req("GET", "/app/version")
         return r.text if r else ""
+
+    async def full_speed(self):
+        """No limits, and enough connections and disk work for multi-gigabit lines."""
+        await self._req("POST", "/app/setPreferences", data={"json": json.dumps({
+            "dl_limit": 0, "up_limit": 0, "scheduler_enabled": False, "queueing_enabled": False,
+            "max_connec": 3000, "max_connec_per_torrent": 300, "max_uploads": -1, "max_uploads_per_torrent": -1,
+            "connection_speed": 200, "request_queue_size": 2000, "async_io_threads": 16, "hashing_threads": 4,
+            "disk_queue_size": 64 * 1024 * 1024, "file_pool_size": 1000})})
 
     async def list(self):
         r = await self._req("GET", "/torrents/info")
