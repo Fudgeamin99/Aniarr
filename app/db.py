@@ -9,6 +9,7 @@ DEFAULTS = {
     "pack_wait_hours": 0,
     "interval_minutes": 30,
     "stall_hours": 24,
+    "dub": 1,                 # 1: anime in English first, Japanese only when there is no dub
     "skip_words": "CAM, HDCAM, TS, HDTS, TELESYNC",
 }
 
@@ -36,6 +37,9 @@ class DB:
             # "Highest available" is new. Older installs switch to it once.
             self.c.execute("DELETE FROM settings WHERE k='resolution'")
             self.c.execute("PRAGMA user_version=1")
+        if self.c.execute("PRAGMA user_version").fetchone()[0] < 2:
+            self.c.execute("ALTER TABLE grabs ADD COLUMN dub INTEGER")   # 0: English was wanted but not found
+            self.c.execute("PRAGMA user_version=2")
         if not self.c.execute("SELECT 1 FROM settings WHERE k='seeded'").fetchone():
             # nekoBT answers without a key; one can be added in Settings.
             self.c.execute("INSERT INTO indexers(name,url,apikey,caps) VALUES(?,?,?,?)",
@@ -86,7 +90,7 @@ class DB:
             g["wanted"] = {tuple(x) for x in json.loads(g["wanted"])}
         return rows
 
-    def add_grab(self, h, title, show_id, kind, season, coverage, wanted):
-        self.run("INSERT OR REPLACE INTO grabs(hash,title,show_id,kind,season,coverage,wanted,state,reconciled,added) "
-                 "VALUES(?,?,?,?,?,?,?,'active',0,?)", h, title, show_id, kind, season,
-                 json.dumps(sorted(coverage)), json.dumps(sorted(wanted)), time.time())
+    def add_grab(self, h, title, show_id, kind, season, coverage, wanted, dub=None):
+        self.run("INSERT OR REPLACE INTO grabs(hash,title,show_id,kind,season,coverage,wanted,state,reconciled,added,dub) "
+                 "VALUES(?,?,?,?,?,?,?,'active',0,?,?)", h, title, show_id, kind, season,
+                 json.dumps(sorted(coverage)), json.dumps(sorted(wanted)), time.time(), dub)

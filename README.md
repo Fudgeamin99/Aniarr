@@ -40,6 +40,10 @@ To change `BT_PORT`, change it in all three places: the setting and both sides o
 
 ### Update
 
+Press **Update now** in Settings. Aniarr downloads the new version from this repository's releases, checks it and restarts. If the new version does not start, it goes back to the previous one.
+
+Some updates change the container itself (qBittorrent, for example). Settings tells you when that is the case. Then run:
+
     docker compose pull
     docker compose up -d
 
@@ -57,7 +61,7 @@ Set `APP_PASSWORD` in `.env`, then build and start it:
 
 ### Publish the image
 
-Every push to `main` runs the tests and publishes `ghcr.io/fudgeamin99/aniarr:latest` for Intel/AMD and ARM computers. A tag such as `v1.0.0` also publishes that version.
+Every push to `main` runs the tests, publishes `ghcr.io/fudgeamin99/aniarr:latest` for Intel/AMD and ARM computers, and makes the release that the Update button installs. A tag such as `v1.0.0` also publishes that version.
 
 GitHub makes the first image private. To let others pull it, open the package from your GitHub profile, go to Package settings and change the visibility to Public.
 
@@ -72,6 +76,8 @@ There are no speed limits and no limit on how many downloads run at once. What y
 ## How it picks
 
 It takes the highest quality it can find, then goes down one step at a time. You can set a ceiling in Settings.
+
+Anime comes in English first: packs, then single episodes. What has no English dub comes in Japanese, and the show's page says so. This relies on the audio languages that nekoBT lists; on other sites, on words such as "Dual Audio" in the name.
 
 1. It looks for a pack for every season you selected that has nothing yet. A pack must hold at least 80% of the season's aired episodes.
 2. Then it gets the missing episodes one by one. If only a pack has them, it downloads just the files you need.

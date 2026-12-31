@@ -9,7 +9,8 @@ import pytest
 from app.db import DB
 from app.browse import Browse, describe
 from app.engine import Engine, EpisodeMap, blocked_word, res_score
-from app.parser import parse, parse_file, title_matches
+from app.parser import audio, parse, parse_file, title_matches
+from app.update import Updater
 from app.sources import MAL, Neko, SourceError, Torznab, magnet_info, torrent_info
 
 
@@ -81,10 +82,10 @@ def test_hashes():
 
 # ---------- the whole plan, against a fake site and fake download engine ----------
 
-def show_data(*counts, unaired=0):
+def show_data(*counts, unaired=0, anime=False):
     eps = [{"s": s + 1, "e": e + 1, "name": "", "air": "2020-01-01T00:00:00+00:00"} for s, n in enumerate(counts) for e in range(n)]
     eps += [{"s": len(counts), "e": counts[-1] + i + 1, "name": "", "air": "2999-01-01T00:00:00+00:00"} for i in range(unaired)]
-    return {"id": 1, "name": "Moon Courier", "year": "2020", "image": "", "url": "", "tvdb": None, "akas": [], "episodes": eps}
+    return {"id": 1, "name": "Moon Courier", "year": "2020", "image": "", "url": "", "tvdb": None, "akas": [], "anime": anime, "episodes": eps}
 
 
 class FakeQB:
@@ -265,3 +266,75 @@ def test_browse(tmp_path):
         assert (await b.about({**show, "anime": False}))["text"] == "t"
     asyncio.run(go())
     assert describe("Moon Courier S01-S03 2160p") == "Season 1-3 pack, 2160p"
+
+
+@pytest.mark.parametrize("title,langs", [
+    ("[G] Moon Courier - 01-16 (WEB 1080p) {Tags:L3;V8;C2;A=ja;F=en;S=en,fr,es;}", {"ja"}),
+    ("Moon Courier S01 {Tags:L3;A=ja,en;S=en;}", {"ja", "en"}),
+    ("Moon Courier S01 {Tags:A=enus;}", {"en"}),
+    ("Moon.Courier.S01.1080p.Dual-Audio.x265", {"en"}), ("Moon Courier S01 English Dub", {"en"}),
+    ("Moon Courier S01 (Hindi Dub)", None), ("Moon Courier S01 English Subbed", None), ("Dublin Nights S01", None),
+])
+def test_audio(title, langs):
+    assert audio(title) == langs
+
+
+JA, EN = " {Tags:A=ja;S=en;}", " {Tags:A=ja,en;S=en;}"
+
+
+def test_english_first_then_japanese_with_warning(tmp_path):
+    rel = [("Moon Courier S01 2160p" + JA, 900), ("Moon Courier S01 1080p" + EN, 2), ("Moon Courier S02 1080p" + JA, 50),
+           ("Moon Courier S02E01 720p" + EN, 3), ("Moon Courier S03 1080p" + JA, 9), ("Moon Courier S04E01 1080p", 9)]
+    e, db, qb, h = rig(tmp_path, rel, show_data(3, 3, 2, 2, anime=True), [1, 2, 3, 4])
+    asyncio.run(e.run_show(1))
+    assert titles(db) == {rel[1][0], rel[2][0], rel[3][0], rel[4][0], rel[5][0]}
+    s2 = next(g for g in db.grabs() if g["title"] == rel[2][0])
+    assert s2["coverage"] == {(2, 2), (2, 3)}
+    assert e.dub_warning(db.show(1)) == ("No English dub found for season 2 episodes 2-3; season 3; season 4 episode 1. "
+                                         "Switched to Japanese audio.")
+
+
+def test_dub_can_be_off_and_other_tv_is_untouched(tmp_path):
+    rel = [("Moon Courier S01 2160p" + JA, 9), ("Moon Courier S01 1080p" + EN, 9)]
+    for i, (anime, dub) in enumerate([(True, 0), (False, 1)]):
+        d = tmp_path / str(i)
+        d.mkdir()
+        e, db, qb, h = rig(d, rel, show_data(3, anime=anime), [1], dub=dub)
+        asyncio.run(e.run_show(1))
+        assert titles(db) == {rel[0][0]} and not e.dub_warning(db.show(1))
+
+
+def test_update(tmp_path):
+    import io
+    import tarfile
+
+    def pack(files):
+        b = io.BytesIO()
+        with tarfile.open(fileobj=b, mode="w:gz") as t:
+            for n, c in files.items():
+                i = tarfile.TarInfo(n)
+                i.size = len(c)
+                t.addfile(i, io.BytesIO(c))
+        return b.getvalue()
+    good = {"app/build.json": b'{"build": 9, "base": "abc"}', "app/main.py": b"new"}
+
+    def run(data, base="abc", digest=None, bad=None):
+        def site(req):
+            if req.url.path.endswith("/latest"):
+                return httpx.Response(200, json={"tag_name": "build-9", "name": "Better", "assets": [{"name": f"aniarr-app-{base}.tar.gz",
+                    "browser_download_url": "https://github.com/x", "digest": digest or "sha256:" + hashlib.sha256(data).hexdigest()}]})
+            return httpx.Response(200, content=data)
+
+        async def go():
+            u = Updater(tmp_path, httpx.MockTransport(site), {"build": 5, "base": "abc"})
+            st = await u.check()
+            return st, await u.install()
+        return asyncio.run(go())
+    for args in ({"data": pack(good), "digest": "sha256:0"}, {"data": pack(good), "base": "def"}, {"data": pack({**good, "../x": b""})},
+                 {"data": pack({**good, "app/../../x": b""})}, {"data": b"junk"}, {"data": pack({"app/build.json": b"{}"})}):
+        with pytest.raises(SourceError):
+            run(**args)
+        assert not (tmp_path / "update" / "9").exists() and not (tmp_path / "x").exists()
+    st, n = run(pack(good))
+    assert st["latest"] == 9 and not st["image"] and n == 9
+    assert (tmp_path / "update" / "9" / "app" / "main.py").read_text() == "new"

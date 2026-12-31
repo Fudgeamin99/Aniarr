@@ -19,8 +19,9 @@ from fastapi.staticfiles import StaticFiles
 from .browse import Browse
 from .db import DB
 from .engine import Engine, EpisodeMap, blocked_word, res_score
-from .parser import norm, parse, title_matches
+from .parser import audio, has_dub, norm, parse, tidy, title_matches
 from .sources import MAL, Neko, QBit, SourceError, Torznab, TVMaze, is_neko
+from .update import Updater
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)   # its request lines would log API keys
@@ -95,6 +96,7 @@ async def lifespan(app):
     app.state.db = db
     app.state.engine = Engine(db, Torznab(), TVMaze(), QBit(f"http://127.0.0.1:{QB_PORT}"), DOWNLOADS)
     app.state.browse = Browse(db, Neko(), app.state.engine.tv, MAL())
+    app.state.updater = Updater(CONFIG)
     e = app.state.engine
     tasks = [asyncio.create_task(t) for t in (keep_qbittorrent(), e.loop_quick(), e.loop_slow())]
     yield
@@ -198,12 +200,14 @@ async def search(q: str, type: str = "all"):
         kind = "movie" if r["movie"] else "pack" if rel.is_pack else "episode" if rel.episodes else "other"
         rid = secrets.token_urlsafe(9)
         results[rid] = {**r, "kind": kind}
-        rows.append({"id": rid, "title": r["title"], "site": r["site"], "size": r["size"], "seeds": r["seeds"], "kind": kind,
+        langs = audio(r["title"])
+        dub_ok = bool(langs and "en" in langs) or not (r["anime"] and st["dub"])
+        rows.append({"id": rid, "audio": "" if langs is None else "English dub" if "en" in langs else "Japanese" if "ja" in langs else "Other", "title": tidy(r["title"]), "site": r["site"], "size": r["size"], "seeds": r["seeds"], "kind": kind,
                      "resolution": rel.resolution, "seasons": sorted(rel.seasons),
-                     "_k": (res_score(rel.resolution, st["resolution"]), r["seeds"] or 0)})
+                     "_k": (dub_ok, res_score(rel.resolution, st["resolution"]), r["seeds"] or 0)})
     while len(results) > 2000:
         results.pop(next(iter(results)))
-    # Dead torrents last, then the preferred quality, then seeds.
+    # Dead torrents last, then English audio for anime, then quality, then seeds.
     rows.sort(key=lambda r: (r["seeds"] != 0, *r.pop("_k")), reverse=True)
     errors = [f"{i['name']}: {i['error']}" for i in db().all("SELECT name,error FROM indexers WHERE error!=''")]
     return {"shows": matches, "releases": rows, "errors": errors}
@@ -216,17 +220,18 @@ async def grab(id: str = Body(embed=True)):
         raise HTTPException(410, "This search is too old. Search again.")
     rel = parse(r["title"])
     kind = r["kind"]
+    no_dub = "This release does not list an English dub." if r["anime"] and db().settings()["dub"] and not has_dub(r["title"]) else ""
     if kind in ("pack", "episode"):
         season = min(rel.seasons) if len(rel.seasons) == 1 else None
         for s in db().shows():
             if title_matches(rel, [s["name"], *s["aliases"], *s["data"].get("akas", [])]):
                 cov = EpisodeMap(s["data"]).coverage(rel)
                 await eng().grab(r["link"], r["title"], s["id"], kind, season, s["name"], cov, cov)
-                return {"ok": True}
+                return {"ok": True, "warning": no_dub}
         await eng().grab(r["link"], r["title"], None, kind, season, rel.title or r["title"])
     else:
         await eng().grab(r["link"], r["title"], None, kind)
-    return {"ok": True}
+    return {"ok": True, "warning": no_dub}
 
 
 @app.post("/api/add/magnet")
@@ -274,7 +279,7 @@ async def shows():
     for s in db().shows():
         em = EpisodeMap(s["data"])
         want = set().union(*(em.season(n) for n in s["seasons"]))
-        out.append({"id": s["id"], "name": s["name"], "image": s["data"]["image"], "status": s["status"],
+        out.append({"id": s["id"], "name": s["name"], "image": s["data"]["image"], "status": s["status"], "warning": eng().dub_warning(s),
                     "have": len(want & eng().owned(s["id"])), "want": len(want)})
     return out
 
@@ -292,14 +297,14 @@ async def show(sid: int):
     for g in db().grabs(sid) if s else []:
         if g["kind"] == "pack" and g["state"] == "active":
             for n in {x[0] for x in g["coverage"]}:
-                packs.setdefault(n, []).append(g["title"])
+                packs.setdefault(n, []).append(tidy(g["title"]))
     seasons = []
     for n in EpisodeMap(data).seasons:
         eps = sorted((e for e in data["episodes"] if e["s"] == n), key=lambda e: e["e"])
         seasons.append({"n": n, "on": tracked["seasons"] is None or n in tracked["seasons"], "packs": packs.get(n, []),
                         "episodes": [{"e": e["e"], "name": e["name"], "state": states[(n, e["e"])]} for e in eps]})
     return {"id": sid, "name": data["name"], "year": data["year"], "image": data["image"], "url": data["url"], "tracked": bool(s),
-            "aliases": tracked["aliases"], "status": tracked["status"], "busy": sid in eng().running, "seasons": seasons}
+            "aliases": tracked["aliases"], "status": tracked["status"], "warning": eng().dub_warning(tracked) if s else "", "busy": sid in eng().running, "seasons": seasons}
 
 
 @app.get("/api/shows/{sid}/about")
@@ -340,7 +345,7 @@ async def downloads():
     out = []
     for h, t in sorted(live.items(), key=lambda x: (x[1]["progress"] >= 1, -x[1]["added_on"])):
         g = known.get(h, {})
-        out.append({"hash": h, "title": g.get("title") or t["name"], "kind": g.get("kind", "other"), "tracked": bool(g.get("show_id")),
+        out.append({"hash": h, "title": tidy(g.get("title") or t["name"]), "kind": g.get("kind", "other"), "tracked": bool(g.get("show_id")), "no_dub": g.get("dub") == 0,
                     "progress": t["progress"], "size": t["size"], "down": t["dlspeed"], "up": t["upspeed"], "eta": t["eta"],
                     "state": t["state"], "seeds": t["num_seeds"]})
     d = shutil.disk_usage(DOWNLOADS)
@@ -431,6 +436,21 @@ async def test_site(i: int, apikey: str | None = Body(default=None, embed=True))
 async def del_site(i: int):
     db().run("DELETE FROM indexers WHERE id=?", i)
     return {"ok": True}
+
+
+# ---------- updates ----------
+
+@app.get("/api/update")
+async def update_status(force: bool = False):
+    return await app.state.updater.check(force)
+
+
+@app.post("/api/update")
+async def update_install():
+    build = await app.state.updater.install()
+    log.info("installed build %s, restarting", build)
+    later(app.state.updater.restart())
+    return {"build": build}
 
 
 @app.get("/")

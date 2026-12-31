@@ -23,13 +23,22 @@ jobs:
 
   image:
     needs: test
+    concurrency: publish
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    outputs:
+      base: ${{ steps.stamp.outputs.base }}
     steps:
       - uses: actions/checkout@v7
+      - name: Stamp the build
+        id: stamp
+        run: |
+          base=$(cat Dockerfile entrypoint.sh launch.py | sha256sum | cut -c1-12)
+          echo "{\"build\": $GITHUB_RUN_NUMBER, \"base\": \"$base\"}" > app/build.json
+          echo "base=$base" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
@@ -54,3 +63,21 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # What the Update button in the app downloads.
+  release:
+    needs: image
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.image.outputs.base }}
+        run: |
+          echo "{\"build\": $GITHUB_RUN_NUMBER, \"base\": \"$BASE\"}" > app/build.json
+          tar -czf "aniarr-app-$BASE.tar.gz" app
+          gh release create "build-$GITHUB_RUN_NUMBER" "aniarr-app-$BASE.tar.gz" \
+            --target "$GITHUB_SHA" --title "$(git log -1 --format=%s)" --notes "" --latest

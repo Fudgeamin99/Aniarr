@@ -1,4 +1,5 @@
 .env
+app/build.json
 config/
 downloads/
 __pycache__/

@@ -276,7 +276,7 @@ class Torznab:
         return {
             "title": title, "link": urljoin(ix["url"], link), "hash": h, "site": ix["name"],
             "size": num(item.findtext("size"), attrs.get("size"), enc.get("length") if enc is not None else None) or 0,
-            "seeds": num(attrs.get("seeders")),
+            "seeds": num(attrs.get("seeders")), "anime": "5070" in cats or is_neko(ix),
             "movie": any(c.startswith("2") and len(c) >= 4 and c.isdigit() for c in cats),
         }
 

@@ -6,7 +6,7 @@ import math
 import re
 import time
 
-from .parser import norm, parse, parse_file, title_matches
+from .parser import has_dub, norm, parse, parse_file, title_matches
 from .sources import SourceError, aired, is_neko, magnet_info, torrent_info
 
 log = logging.getLogger("aniarr")
@@ -98,12 +98,12 @@ class Engine:
                 return []
         return [r for rs in await asyncio.gather(*(one(ix) for ix in ixs)) for r in rs]
 
-    async def by_tvdb(self, tvdb, season):
+    async def by_tvdb(self, tvdb, season, **extra):
         out = []
         for ix in self.db.all("SELECT * FROM indexers"):
             if tvdb and json.loads(ix["caps"] or "{}").get("tvdb"):
                 try:
-                    for r in await self.tz.search(ix, t="search" if is_neko(ix) else "tvsearch", tvdbid=tvdb, season=season):
+                    for r in await self.tz.search(ix, t="search" if is_neko(ix) else "tvsearch", tvdbid=tvdb, season=season, **(extra if is_neko(ix) else {})):
                         out.append({**r, "trusted": True})   # the site matched the show for us
                 except SourceError as e:
                     self.db.run("UPDATE indexers SET error=? WHERE id=?", str(e), ix["id"])
@@ -124,26 +124,26 @@ class Engine:
         base = f"{self.root}/TV/{safe_name(title)}"
         return (f"{base}/Season {season:02d}", True) if season is not None else (base, False)
 
-    async def grab(self, link, title, show_id=None, kind="other", season=None, name=None, coverage=(), wanted=()):
+    async def grab(self, link, title, show_id=None, kind="other", season=None, name=None, coverage=(), wanted=(), dub=None):
         payload = await self.tz.resolve(link) if isinstance(link, str) else link
         h, own = magnet_info(payload) if isinstance(payload, str) else torrent_info(payload)
         if h in await self.qb.list():
             raise SourceError("This torrent is already in your downloads.")
         path, flat = self.folder(kind, name or title or own, season) if kind != "other" else (f"{self.root}/Other", False)
         await self.qb.add(payload, path, flat)
-        self.db.add_grab(h, title or own, show_id, kind, season, coverage, wanted)
+        self.db.add_grab(h, title or own, show_id, kind, season, coverage, wanted, dub)
         self.db.run("DELETE FROM blocked WHERE hash=?", h)
         log.info("added %s", title or own)
         return h
 
-    async def _take(self, ranked, show, cov_wanted):
+    async def _take(self, ranked, show, cov_wanted, dub):
         """Add the first candidate that works. Returns its coverage, or None."""
         for r in ranked:
             cov = r["cov"] & cov_wanted
             seasons = {s for s, _ in r["cov"]}
             try:
                 await self.grab(r["link"], r["title"], show["id"], "pack" if r["rel"].is_pack else "episode",
-                                min(seasons) if len(seasons) == 1 else None, show["name"], cov, cov_wanted)
+                                min(seasons) if len(seasons) == 1 else None, show["name"], cov, cov_wanted, int(r["dub"]) if dub else None)
                 return cov
             except SourceError as e:
                 log.warning("skipped %s: %s", r["title"], e)
@@ -182,7 +182,7 @@ class Engine:
         if not show or not show["seasons"]:
             return
         await self.qb.version()    # raises early if the engine is not up yet
-        if time.time() - (show["refreshed"] or 0) > 12 * 3600:
+        if time.time() - (show["refreshed"] or 0) > 12 * 3600 or "anime" not in show["data"]:
             try:
                 show["data"] = await self.tv.show(sid)
                 self.db.run("UPDATE shows SET data=?, refreshed=? WHERE id=?", json.dumps(show["data"]), time.time(), sid)
@@ -196,6 +196,7 @@ class Engine:
         if not need:
             return self.status(sid, "Everything that has aired is here or on its way.")
 
+        want_dub = bool(st["dub"] and show["data"].get("anime"))
         seen = {r["hash"] for r in self.db.all("SELECT hash FROM blocked UNION SELECT hash FROM grabs")}
         pool = {}
 
@@ -209,73 +210,80 @@ class Engine:
                     continue
                 cov = em.coverage(rel)
                 if cov:
-                    pool[key] = {**r, "rel": rel, "cov": cov}
+                    pool[key] = {**r, "rel": rel, "cov": cov, "dub": has_dub(r["title"])}
 
         def rank(cands, target):
-            """Best first: quality, then nothing extra to download, then how much it fills, then seeds."""
-            return sorted(cands, key=lambda r: (res_score(r["rel"].resolution, st["resolution"]), r["cov"] <= target,
+            """Best first: English audio if that matters, quality, then nothing extra to download, then how much it fills, then seeds."""
+            return sorted(cands, key=lambda r: (want_dub and r["dub"], res_score(r["rel"].resolution, st["resolution"]), r["cov"] <= target,
                                                 len(r["cov"] & target), math.log2((r["seeds"] or 0) + 1)), reverse=True)
 
         def drop(ranked_hashes):
             for k in [k for k, r in pool.items() if (r["hash"] or r["link"]) in ranked_hashes]:
                 pool.pop(k)
 
-        # Step 1: a pack for every season that has nothing yet.
-        empty = [s for s in show["seasons"] if em.season(s) and em.season(s) <= need]
-        if empty:
+        if any(em.season(s) and em.season(s) <= need for s in show["seasons"]):
             self.status(sid, "Looking for season packs")
         for n in ask:
             collect(await self.sites(cats=[5000], q=n))
         for s in sorted({s for s, _ in need}):
             collect(await self.by_tvdb(show["data"].get("tvdb"), s))
+            if want_dub:
+                collect(await self.by_tvdb(show["data"].get("tvdb"), s, audio_lang="en"))
             for n in ask[:2]:
                 collect(await self.sites(cats=[5000], q=f"{n} S{s:02d}"))
-        while empty:
-            target = set().union(*(em.season(s) for s in empty))
-
-            def fills(r):
-                return [s for s in empty if len(r["cov"] & em.season(s)) >= PACK_MIN * len(em.season(s))]
-            packs = [r for r in pool.values() if r["rel"].is_pack and fills(r)]
-            if not packs:
-                break
-            ranked = rank(packs, target)
-            got = await self._take(ranked, show, target)
-            if got is None:
-                drop({r["hash"] or r["link"] for r in ranked})
-                break
-            need -= got
-            taken = {g["hash"] for g in self.db.grabs(sid)}
-            drop(taken)
-            empty = [s for s in empty if em.season(s) <= need]
-
-        # Step 2: single episodes for whatever is left.
-        first = show["first_search"]
-        now = time.time()
+        first, now = show["first_search"], time.time()
         for s in show["seasons"]:
             first.setdefault(str(s), now)
         self.db.run("UPDATE shows SET first_search=? WHERE id=?", json.dumps(first), sid)
-        waiting = [s for s in empty if now - first[str(s)] < st["pack_wait_hours"] * 3600]
-        need = {x for x in need if x[0] not in waiting}
-        if need:
-            self.status(sid, "Looking for missing episodes")
         back = {v: k for k, v in em.abs.items()}
-        queries = 0
-        for ep in sorted(need):
-            if ep not in need:
-                continue
-            cands = [r for r in pool.values() if ep in r["cov"]]
-            if not cands and queries < MAX_EPISODE_QUERIES:
-                queries += 1
-                collect(await self.sites(cats=[5000], q=f"{ask[0]} S{ep[0]:02d}E{ep[1]:02d}"))
-                cands = [r for r in pool.values() if ep in r["cov"]]
-                if not cands and ep in back:
-                    collect(await self.sites(cats=[5070], q=f"{ask[0]} {back[ep]:02d}"))
-                    cands = [r for r in pool.values() if ep in r["cov"]]
-            if cands:
-                ranked = rank(cands, need)
-                got = await self._take(ranked, show, need)
-                need -= got or set()
-                drop({r["hash"] or r["link"] for r in ranked} if got is None else {g["hash"] for g in self.db.grabs(sid)})
+        asked = set()
+        waiting = []
+
+        # Anime goes round twice: everything that exists in English, then the rest in Japanese.
+        for only_dub in ([True, False] if want_dub else [False]):
+            def usable():
+                return [r for r in pool.values() if r["dub"] or not only_dub]
+
+            # Packs first.
+            empty = [s for s in show["seasons"] if em.season(s) and em.season(s) <= need]
+            while empty:
+                target = set().union(*(em.season(s) for s in empty))
+
+                def fills(r):
+                    return [s for s in empty if len(r["cov"] & em.season(s)) >= PACK_MIN * len(em.season(s))]
+                ranked = rank([r for r in usable() if r["rel"].is_pack and fills(r)], target)
+                if not ranked:
+                    break
+                got = await self._take(ranked, show, target, want_dub)
+                if got is None:
+                    drop({r["hash"] or r["link"] for r in ranked})
+                    break
+                need -= got
+                drop({g["hash"] for g in self.db.grabs(sid)})
+                empty = [s for s in empty if em.season(s) <= need]
+
+            # Then single episodes for whatever is left.
+            waiting = [s for s in empty if now - first[str(s)] < st["pack_wait_hours"] * 3600]
+            todo = {x for x in need if x[0] not in waiting}
+            if todo:
+                self.status(sid, "Looking for missing episodes" + (" in English" if only_dub else ""))
+            for ep in sorted(todo):
+                if ep not in todo:
+                    continue
+
+                def cands():
+                    return [r for r in usable() if ep in r["cov"]]
+                if not cands() and ep not in asked and len(asked) < MAX_EPISODE_QUERIES:
+                    asked.add(ep)
+                    collect(await self.sites(cats=[5000], q=f"{ask[0]} S{ep[0]:02d}E{ep[1]:02d}"))
+                    if not cands() and ep in back:
+                        collect(await self.sites(cats=[5070], q=f"{ask[0]} {back[ep]:02d}"))
+                if cands():
+                    ranked = rank(cands(), todo)
+                    got = await self._take(ranked, show, todo, want_dub)
+                    need -= got or set()
+                    todo -= got or set()
+                    drop({r["hash"] or r["link"] for r in ranked} if got is None else {g["hash"] for g in self.db.grabs(sid)})
 
         left = len(want - self.owned(sid))
         if not left:
@@ -342,6 +350,30 @@ class Engine:
                     and t["progress"] < 0.01 and time.time() - g["added"] > hours * 3600:
                 log.info("dead torrent, trying another: %s", g["title"])
                 await self.reject(g)
+
+    def dub_warning(self, show):
+        """Says which episodes came in Japanese because no English dub turned up. Empty if none did."""
+        eps = set()
+        for g in self.db.grabs(show["id"]):
+            if g["dub"] == 0 and g["state"] == "active":
+                eps |= g["coverage"]
+        if not eps:
+            return ""
+        em, parts = EpisodeMap(show["data"]), []
+        for s in sorted({s for s, _ in eps}):
+            mine = sorted(e for x, e in eps if x == s)
+            if {(s, e) for e in mine} >= em.season(s):
+                parts.append(f"season {s}")
+                continue
+            runs = []
+            for e in mine:
+                if runs and e == runs[-1][1] + 1:
+                    runs[-1][1] = e
+                else:
+                    runs.append([e, e])
+            parts.append(f"season {s} episode{'s' if len(mine) > 1 else ''} "
+                         + ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs))
+        return "No English dub found for " + "; ".join(parts) + ". Switched to Japanese audio."
 
     async def episode_states(self, show):
         """{(s, e): state} for the show page."""

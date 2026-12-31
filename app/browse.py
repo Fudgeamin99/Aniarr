@@ -5,7 +5,7 @@ import logging
 import re
 import time
 
-from .parser import norm, parse
+from .parser import has_dub, norm, parse
 from .sources import SourceError
 
 log = logging.getLogger("aniarr")
@@ -23,6 +23,8 @@ def describe(title):
         parts.append((f"Season {min(r.seasons)}, " if r.seasons else "") + f"episode {max(r.episodes)}")
     if r.resolution:
         parts.append(f"{r.resolution}p")
+    if has_dub(title):
+        parts.append("English dub")
     text = ", ".join(parts)
     return text[:1].upper() + text[1:]
 

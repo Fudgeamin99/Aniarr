@@ -19,6 +19,28 @@ RE_YEAR = re.compile(r"(?<!\d)(19\d\d|20\d\d)(?!\d|p)")
 RE_TAGS = re.compile(r"\s*\{Tags:.*?\}\s*$", re.I)
 
 
+RE_AUDIO = re.compile(r"\{Tags:(?:[^}]*;)?\s*A[=-]([^;}]*)", re.I)
+RE_DUB = re.compile(r"\b(?:dual|multi)[ ._-]?audio\b|\beng(?:lish)?[ ._-]?dub|(?<!hindi )(?<!french )(?<!german )(?<!spanish )"
+                    r"(?<!italian )(?<!latino )(?<!russian )(?<!tamil )(?<!arabic )(?<!polish )\bdub(?:bed)?\b", re.I)
+
+
+def audio(title):
+    """Audio languages a release says it has, such as {"en", "ja"}. None when it does not say."""
+    m = RE_AUDIO.search(title)
+    if m:
+        return {x.strip().lower()[:2] for x in m.group(1).split(",") if x.strip()} or None
+    return {"en"} if RE_DUB.search(re.sub(r"[._-]", " ", title)) else None
+
+
+def tidy(title):
+    """The name without nekoBT's tag block, for showing."""
+    return RE_TAGS.sub("", title)
+
+
+def has_dub(title):
+    return "en" in (audio(title) or ())
+
+
 @dataclass
 class Release:
     title: str = ""                       # text in front of the season/episode marker
