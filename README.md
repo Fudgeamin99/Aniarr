@@ -94,12 +94,13 @@ Aniarr opens each torrent's file list to check what is really inside, so a pack 
 The Space page lists your biggest folders. Open one with **Choose files** and tick what you want smaller. Aniarr converts only the files you tick, to H.265, one at a time and at low priority. It covers everything in the downloads folder, not only what Aniarr downloaded.
 
 - Surround sound, all languages, subtitles, fonts and chapters stay. Lossless sound up to 5.1 becomes E-AC-3 with every channel. 7.1 and Atmos are not touched.
-- A new file replaces the original only if it is at least 10% smaller and its length, picture size, sound channels and subtitles match.
+- A new file replaces the original only if it is at least 20% smaller and its length, picture size, sound channels and subtitles match.
+- For a 24 minute episode in 1080p, **Balanced** aims for about 900 MB and **Smallest** for about 450 MB. It stops lowering the quality before it shows.
 - Originals are kept for 7 days in the hidden folder `.aniarr-originals`, so the space comes free after that. You can change this in Settings, or put an original back.
 - Files that are already small, are in Dolby Vision or are interlaced cannot be ticked. Three short samples are tried first, so a file that would not shrink does not cost hours.
 - A converted file can no longer be shared, so its torrent is removed from the list.
 
-A small processor may need an hour or more per episode. A graphics chip is many times faster: see `devices` in the compose file.
+A small processor may need an hour or more per episode. A graphics chip is many times faster: see `devices` in the compose file. The Space page names the chip it found and shows how busy it is. NVIDIA cards are not supported.
 
 ## Other sites
 

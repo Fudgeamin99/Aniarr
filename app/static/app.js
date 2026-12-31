@@ -370,13 +370,16 @@ async function spacePage() {
   const bar = h("div", {}), job = h("p", {}), stop = h("button", { onclick: act(() => send("cancel")) }, "Stop converting");
   const work = h("div", { class: "box stack", hidden: true }, job, h("div", { class: "bar", role: "progressbar", "aria-label": "Converting", "aria-valuemin": 0, "aria-valuemax": 100 }, bar), h("div", {}, stop));
   const sum = h("p", { class: "soft" });
-  now.append(sum, work);
+  const chip = h("p", { class: "soft" });
+  now.append(sum, chip, work);
   function draw() {
     sum.textContent = [d.saved > 0 ? "Saved " + size(d.saved) + " on " + plural(d.converted, "file") : "", size(d.free) + " free", d.scanning ? "Looking through your files…" : ""].filter(Boolean).join(". ").replace("….", "…");
+    chip.textContent = !d.encoder ? "Checking for a graphics chip…" : d.chip ? "Converts with " + d.chip + " (" + (d.encoder === "qsv" ? "Quick Sync" : "VAAPI") + ")."
+      : "Converts with the processor" + (d.cpu ? ", " + d.cpu : "") + ". No usable graphics chip was found.";
     work.hidden = !d.current && !d.queued;
     if (d.current) {
-      const p = Math.floor(d.current.part * 100);
-      job.textContent = "Converting " + d.current.name + ": " + p + "%" + (d.current.left ? ", " + time(d.current.left) : "") + (d.queued ? ". " + d.queued + " more to go" : "") + ". Using the " + (d.current.with === "cpu" ? "processor" : "graphics chip") + ".";
+      const c = d.current, p = Math.floor(c.part * 100);
+      job.textContent = (c.testing ? "Testing how small " + c.name + " can get" : "Converting " + c.name + ": " + p + "%" + (c.left ? ", " + time(c.left) : "") + (c.size ? ", about " + size(c.size) + " when done" : "")) + (d.queued ? ". " + d.queued + " more to go" : "") + ". Using the " + (d.current.with === "cpu" ? "processor" : "graphics chip" + (d.busy == null ? "" : ", " + d.busy + "% busy")) + ".";
       bar.style.width = p + "%";
       bar.parentNode.setAttribute("aria-valuenow", p);
     } else job.textContent = plural(d.queued, "file") + " waiting";
@@ -402,7 +405,7 @@ async function spacePage() {
     return h("article", { class: "item" }, h("div", { class: "row" },
       h("div", { class: "grow" }, h("strong", {}, f.name),
         h("div", { class: "soft" }, size(f.size) + " in " + plural(f.count, "file") + ", " + size(f.size / f.count) + (f.count > 1 ? " each" : "")),
-        h("div", { class: "soft small" }, [f.wait ? f.wait + " waiting or converting" : "", f.can ? plural(f.can, "file") + " could be smaller" : "Nothing to gain here"].filter(Boolean).join(", "))),
+        h("div", { class: "soft small" }, [f.wait ? f.wait + " waiting or converting" : "", f.can ? plural(f.can, "file") + " could be smaller" : f.wait ? "" : "Already small"].filter(Boolean).join(", "))),
       h("button", { "data-key": "open:" + f.path, "aria-expanded": String(isOpen), onclick: act(async () => { isOpen ? open.delete(f.path) : open.add(f.path); drawn = ""; await refresh(); }) }, isOpen ? "Hide files" : "Choose files")),
     isOpen && h("div", { class: "files" }, f.files.map((x) => {
       const can = x.state === "can" || x.state === "failed";
@@ -417,6 +420,7 @@ async function spacePage() {
     const dlg = h("dialog", { "aria-labelledby": "ct", onclose: () => dlg.remove() }, h("div", { class: "stack" },
       h("h2", { id: "ct" }, "Make " + plural(files.length, "file") + " smaller?"), h("p", {}, files.slice(0, 3).map((x) => x.name).join(", ") + (files.length > 3 ? " and " + (files.length - 3) + " more" : "")),
       h("p", { class: "soft" }, "The picture is converted to H.265. Surround sound, all languages and all subtitles stay."),
+      d.keep_days && d.free < files.reduce((n, x) => n + x.size, 0) * 0.4 && h("p", { class: "warn" }, "You have " + size(d.free) + " free, and originals stay for " + plural(d.keep_days, "day") + ", so space may run out partway. In Settings, set Keep originals to Delete right away once you like the result."),
       h("p", { class: "soft" }, "If a file is still being shared, sharing stops for its whole torrent. " + (d.keep_days ? "Originals are kept for " + plural(d.keep_days, "day") + ", so the space comes free after that." : "Originals are deleted as soon as the new file passes its checks.")),
       h("div", { class: "row" }, h("button", { class: "main", onclick: act(async () => { await send("convert", { paths: files.map((x) => x.path) }); files.forEach((x) => picked.delete(x.path)); dlg.close(); }) }, "Convert"),
         h("button", { onclick: () => dlg.close() }, "Go back"))));
@@ -488,6 +492,7 @@ async function settingsPage() {
       text("skip_words", "Skip releases containing", { value: s.skip_words }),
       h("h2", {}, "Making files smaller"),
       pick("convert_quality", "Picture", [[1, "Best looking"], [2, "Balanced"], [3, "Smallest"]]),
+      h("p", { class: "soft small" }, "For a 24 minute episode in 1080p, Balanced aims for about 900 MB and Smallest for about 450 MB. Busy scenes can need more."),
       pick("keep_days", "Keep originals", [[0, "Delete right away"], [1, "1 day"], [7, "7 days"], [30, "30 days"]]),
       h("div", {}, h("button", { class: "main" }, "Save"))),
     updateBox()));

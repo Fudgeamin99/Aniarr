@@ -6,7 +6,7 @@ import re
 import httpx
 import pytest
 
-from app.convert import command, problem, worth
+from app.convert import QUALITY, Converter, chip_name, cpu_name, engine_time, command, problem, worth
 from app.db import DB
 from app.browse import Browse, describe
 from app.engine import Engine, EpisodeMap, blocked_word, leanness, res_score
@@ -406,7 +406,7 @@ def test_prefers_smaller_releases(tmp_path):
 
 
 def film(**kw):
-    return {"length": 1440, "video": 0, "codec": "h264", "height": 1080, "width": 1920, "hdr": False, "transfer": "bt709", "dolby": False,
+    return {"length": 1440, "fps": 23.976, "video": 0, "codec": "h264", "height": 1080, "width": 1920, "hdr": False, "transfer": "bt709", "dolby": False,
             "interlaced": False, "audio": [{"codec": "flac", "ch": 6, "ma": False}, {"codec": "ac3", "ch": 6, "ma": False},
                                            {"codec": "truehd", "ch": 8, "ma": False}], "subs": ["ass"], **kw}
 
@@ -418,10 +418,83 @@ def test_what_is_worth_converting():
 
 
 def test_converting_keeps_surround():
-    c = " ".join(command("a.mkv", "b.mkv", film(), "cpu", 2))
+    c = " ".join(command("a.mkv", "b.mkv", film(), "cpu", 20))
     assert "-c copy" in c and "-c:a:0 eac3 -b:a:0 640k" in c and "-c:a:1" not in c and "-c:a:2" not in c
     ok = film(codec="hevc")
     assert not problem(film(), ok)
     assert "sound" in problem(film(), {**ok, "audio": ok["audio"][:2]})
     assert "sound" in problem(film(), {**ok, "audio": [{**ok["audio"][0], "ch": 2}, *ok["audio"][1:]]})
     assert problem(film(), {**ok, "length": 1400}) and problem(film(), {**ok, "subs": []}) and problem(film(), None)
+
+
+def test_tuning_reaches_the_goal(tmp_path):
+    def run(first, picture, halving=6):
+        c = Converter(DB(tmp_path / "c.db"), None, tmp_path)
+        tried = []
+
+        async def sample(src, info, way, q, out, chip_reads):
+            tried.append(q)
+            return first / 2 ** ((q - tried[0]) / halving)
+        c.sample = sample
+        return (*asyncio.run(c.tune(None, film(), "qsv", picture, None)), tried)
+    q, size, tried = run(1.4e9, 2)
+    assert 23 < q <= 28 and size < 1e9 and len(tried) == 2
+    assert run(5e9, 2)[0] == QUALITY["qsv"][2][1]        # never past the worst allowed
+    assert run(3e9, 1)[2] == [20]                        # "Best looking" is not traded away
+    assert run(0.5e9, 2)[2] == [23]
+
+
+def test_skipped_file_can_be_tried_with_another_setting(tmp_path):
+    db = DB(tmp_path / "c.db")
+    c = Converter(db, None, tmp_path)
+    f = {"size": 6e9, "info": film()}
+    db.run("INSERT INTO jobs VALUES('a','skipped','',1,2,'','',0)")
+    assert c.state("a", f, c.jobs(), set(), 2)[0] == "leave" and c.state("a", f, c.jobs(), set(), 3)[0] == "can"
+
+
+def test_converted_but_still_big_can_go_again(tmp_path):
+    db = DB(tmp_path / "c.db")
+    c = Converter(db, None, tmp_path)
+    db.run("INSERT INTO jobs VALUES('a','done','',5,2,'','a',0),('b','done','',5,2,'kept/b','b',0)")
+    big, small = {"size": 2.1e9, "info": film(codec="hevc")}, {"size": 0.9e9, "info": film(codec="hevc")}
+    made = c.made(c.jobs())
+    assert c.state("a", big, c.jobs(), made, 2)[0] == "can" and c.state("a", small, c.jobs(), made, 2)[0] == "leave"
+    assert c.state("b", big, c.jobs(), made, 2)[0] == "leave"
+
+
+def test_chip_names():
+    assert cpu_name("processor : 0\nmodel name\t: Intel(R) Pentium(R) Gold 8505\n") == "Intel Pentium Gold 8505"
+    assert cpu_name("model name : 12th Gen Intel(R) Core(TM) i5-1235U\n") == "Intel Core i5-1235U"
+    assert cpu_name("model name : AMD Ryzen 5 5600G with Radeon Graphics\n") == "AMD Ryzen 5 5600G" and cpu_name("") == ""
+    assert chip_name("0x8086", "0000:00:02.0", "Intel N100") == "Intel graphics built into the Intel N100"
+    assert chip_name("0x8086", "0000:03:00.0", "Intel N100") == "Intel graphics card"
+    assert chip_name("", "", "") == "Graphics"
+
+
+def test_chip_load(monkeypatch, tmp_path):
+    (tmp_path / "fdinfo").mkdir()
+    one = "drm-driver:\ti915\ndrm-client-id:\t7\ndrm-engine-render:\t100 ns\ndrm-engine-video:\t{} ns\n"
+    real = __import__("pathlib").Path
+    monkeypatch.setattr("app.convert.Path", lambda p: tmp_path / "fdinfo" if str(p).startswith("/proc/") else real(p))
+    assert engine_time(5) is None
+    for n in "34":
+        (tmp_path / "fdinfo" / n).write_text(one.format(1000))     # one client, open twice
+    assert engine_time(5) == 1000
+    c = Converter(DB(tmp_path / "c.db"), None, tmp_path)
+    c.proc = type("P", (), {"pid": 5, "returncode": None})()
+    c.current = {"with": "qsv"}
+    clock = [100.0]
+    monkeypatch.setattr("app.convert.time.monotonic", lambda: clock[0])
+    assert c.chip_busy() is None
+    clock[0] = 102.0
+    for n in "34":
+        (tmp_path / "fdinfo" / n).write_text(one.format(1000 + 1_500_000_000))
+    assert c.chip_busy() == 75
+    c.current = {"with": "cpu"}
+    assert c.chip_busy() is None
+
+
+def test_chip_reads_the_video_too():
+    c = command("a.mkv", "b.mkv", film(), "qsv", 23, True)
+    assert c.index("-hwaccel") < c.index("-i") and "hevc_qsv" in c
+    assert "-hwaccel" not in command("a.mkv", "b.mkv", film(), "vaapi", 23)
