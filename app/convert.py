@@ -6,7 +6,9 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -17,17 +19,73 @@ from .sources import SourceError
 log = logging.getLogger("aniarr")
 TMP, KEPT = ".aniarr-tmp", ".aniarr-originals"
 MIN_SIZE = 50_000_000
-MIN_SAVING = 0.10
-QUALITY = {1: 18, 2: 20, 3: 23}          # lower is better looking and bigger
+MIN_SAVING = 0.20
+# Where each encoder starts and how far it may go, by the "Picture" setting. Lower looks better and is bigger.
+QUALITY = {"qsv": {1: (20, 20), 2: (23, 28), 3: (26, 31)}, "vaapi": {1: (20, 20), 2: (24, 29), 3: (27, 32)},
+           "cpu": {1: (18, 18), 2: (20, 25), 3: (22, 27)}}
+GOAL = {2: 5, 3: 2.5}                     # Mbit/s to aim for at 1080p; "Best looking" has no goal
 LOSSLESS = ("flac", "truehd", "mlp", "alac")
+CHIP = "/dev/dri/renderD128"
+CHIP_READS = ["-hwaccel", "vaapi", "-hwaccel_device", CHIP]     # falls back by itself for formats the chip cannot read
 ENCODERS = {
-    "qsv": (["-hwaccel", "none"], "format=p010le",
-            lambda q: ["hevc_qsv", "-profile:v", "main10", "-preset", "slow", "-global_quality", str(q)]),
-    "vaapi": (["-vaapi_device", "/dev/dri/renderD128"], "format=p010le,hwupload",
+    "qsv": ([], "format=p010le",
+            lambda q: ["hevc_qsv", "-profile:v", "main10", "-preset", "medium", "-global_quality", str(q)]),
+    "vaapi": (["-vaapi_device", CHIP], "format=p010le,hwupload",
               lambda q: ["hevc_vaapi", "-profile:v", "main10", "-qp", str(q)]),
     "cpu": ([], "format=yuv420p10le",
             lambda q: ["libx265", "-preset", "medium", "-crf", str(q), "-x265-params", "log-level=error"]),
 }
+
+
+def start(way, chip_reads):
+    """Options in front of the input: the devices to use."""
+    if not chip_reads:
+        return ENCODERS[way][0]
+    return CHIP_READS
+
+
+def text(path):
+    try:
+        return Path(path).read_text(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def cpu_name(info):
+    m = re.search(r"^model name\s*:\s*(.+)$", info, re.M)
+    name = re.sub(r"\((?:R|TM)\)|\bCPU\b|\bProcessor\b|@.*|\b\d+th Gen\b|\b(?:with|w/) .*", " ", m.group(1)) if m else ""
+    return " ".join(name.split())
+
+
+def chip_name(vendor, address, cpu):
+    """What to call the graphics chip. Built-in ones have no name of their own, so the processor's is given."""
+    maker = {"0x8086": "Intel", "0x1002": "AMD", "0x10de": "NVIDIA"}.get(vendor, "")
+    name = (maker + " graphics").strip()
+    name = name[0].upper() + name[1:]
+    if maker == "Intel":
+        return f"{name} built into the {cpu}" if address.endswith("00:02.0") and cpu else name + " card"
+    return f"{name} (processor: {cpu})" if cpu else name
+
+
+def engine_time(pid):
+    """Nanoseconds the graphics chip's video engine has spent on a process, or None if the system does not tell."""
+    seen = {}
+    try:
+        for f in Path(f"/proc/{pid}/fdinfo").iterdir():
+            t = text(f)
+            if "drm-engine-" not in t:
+                continue
+            who = re.search(r"drm-client-id:\s*(\d+)", t)
+            seen[who.group(1) if who else f.name] = {k: int(v) for k, v in re.findall(r"drm-engine-([\w-]+):\s*(\d+) ns", t)}
+    except OSError:
+        return None
+    if not seen:
+        return None
+    totals = {}
+    for engines in seen.values():
+        for k, v in engines.items():
+            totals[k] = totals.get(k, 0) + v
+    return max(totals.values(), default=0)      # the busiest part of the chip
 
 
 async def run(*cmd, limit=60):
@@ -60,7 +118,7 @@ async def probe(path):
         return None
     v = vids[n]
     return {
-        "length": length, "video": n, "codec": v.get("codec_name", ""), "height": v.get("height") or 0, "width": v.get("width") or 0,
+        "length": length, "fps": frames(v), "video": n, "codec": v.get("codec_name", ""), "height": v.get("height") or 0, "width": v.get("width") or 0,
         "hdr": v.get("color_transfer") in ("smpte2084", "arib-std-b67"), "transfer": v.get("color_transfer") or "",
         "dolby": any("DOVI" in x.get("side_data_type", "") for x in v.get("side_data_list", [])),
         "interlaced": v.get("field_order", "progressive") not in ("progressive", "unknown"),
@@ -68,6 +126,20 @@ async def probe(path):
                   for s in d["streams"] if s["codec_type"] == "audio"],
         "subs": [s.get("codec_name", "") for s in d["streams"] if s["codec_type"] == "subtitle"],
     }
+
+
+def frames(v):
+    """Frames a second, or 0 if the file does not say."""
+    a, _, b = (v.get("avg_frame_rate") or "").partition("/")
+    return int(a) / int(b) if a.isdigit() and b.isdigit() and int(b) else 0
+
+
+def goal(info, picture):
+    """The picture size to aim for in bytes, or None."""
+    if picture not in GOAL:
+        return None
+    scale = 2.5 if info["width"] > 2000 or info["height"] > 1200 else 1 if info["height"] > 800 else 0.5
+    return GOAL[picture] * scale * 1e6 / 8 * info["length"]
 
 
 def worth(info, size):
@@ -81,16 +153,17 @@ def worth(info, size):
     rate = size * 8 / info["length"] / 1e6                     # Mbit/s
     big = info["width"] > 2000 or info["height"] > 1200
     if info["codec"] in ("hevc", "av1", "vp9"):
-        limit = 25 if big else 9
+        limit = 18 if big else 7 if info["height"] > 800 else 4
     else:
         limit = 9 if big else 2.5 if info["height"] > 600 else 1.5
     return "" if rate > limit else "already small"
 
 
-def command(src, out, info, encoder, quality):
-    before, filt, enc = ENCODERS[encoder]
+def command(src, out, info, encoder, quality, chip_reads=False):
+    _, filt, enc = ENCODERS[encoder]
+    before = start(encoder, chip_reads)
     n = info["video"]
-    codec, *opts = enc(QUALITY[quality])
+    codec, *opts = enc(quality)
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-y", *before, "-i", "file:" + str(src),
            "-map", "0", "-map", "-0:d?", "-map_metadata", "0", "-map_chapters", "0", "-c", "copy",
            f"-c:v:{n}", codec, f"-filter:v:{n}", filt]
@@ -129,7 +202,8 @@ class Converter:
         self.files, self.scanned, self.scanning = {}, 0, None
         self.busy = set()                 # files of torrents that are still downloading
         self.current, self.proc, self.stopped = None, None, False
-        self.encoder = None
+        self.encoder, self.chip, self.cpu = None, "", cpu_name(text("/proc/cpuinfo"))
+        self.load = None                  # (time, engine time) of the last look
         self.wake = asyncio.Event()
 
     # ----- finding files -----
@@ -198,7 +272,7 @@ class Converter:
     def jobs(self):
         return {r["path"]: r for r in self.db.all("SELECT * FROM jobs")}
 
-    def state(self, p, f, jobs, made):
+    def state(self, p, f, jobs, made, picture):
         """(state, note) of one file: can, wait, failed or leave."""
         j = jobs.get(p)
         why = worth(f["info"], f["size"])
@@ -206,29 +280,33 @@ class Converter:
             return "wait", "converting" if j["state"] == "running" else "waiting"
         if p in self.busy:
             return "leave", "still downloading"
-        if p in made:
-            return "leave", "converted"
+        if p in made and (why or next(x for x in jobs.values() if x["out"] == p and x["state"] == "done")["backup"]):
+            return "leave", "converted"       # with the original still kept, put that back first
         if why:
             return "leave", why
-        if j and j["state"] == "skipped":
-            return "leave", "would not get smaller"
+        if j and j["state"] == "skipped" and j["after"] == picture:      # another setting may still help
+            return "leave", "would not get much smaller"
         if j and j["state"] == "failed":
             return "failed", j["note"]
-        return "can", ""
+        return "can", "converted before, and doing it again costs a little quality" if p in made else ""
+
+    def picture(self):
+        n = self.db.settings()["convert_quality"]
+        return n if n in (1, 2, 3) else 2
 
     @staticmethod
     def made(jobs):
-        """Files this converter wrote. Converting them again would only cost quality."""
+        """Files this converter wrote."""
         return {j["out"] for j in jobs.values() if j["state"] == "done"}
 
     def view(self, opened=()):
         self.refresh()
         jobs, folders = self.jobs(), {}
-        made = self.made(jobs)
+        made, picture = self.made(jobs), self.picture()
         for p, f in self.files.items():
             path = os.path.dirname(p)
             d = folders.setdefault(path, {"path": path, "name": path or "Top folder", "size": 0, "count": 0, "can": 0, "wait": 0, "files": []})
-            state, note = self.state(p, f, jobs, made)
+            state, note = self.state(p, f, jobs, made, picture)
             d["size"] += f["size"]
             d["count"] += 1
             d["can"] += state in ("can", "failed")
@@ -250,13 +328,13 @@ class Converter:
                 "kept": {"files": len(kept), "size": sum(j["before"] for j in kept)},
                 "recent": [{"path": j["path"], "name": os.path.basename(j["out"]), "before": j["before"], "after": j["after"],
                             "kept": bool(j["backup"])} for j in sorted(done, key=lambda j: -j["at"])[:12]],
-                "encoder": self.encoder, "free": shutil.disk_usage(self.root).free}
+                "encoder": self.encoder, "chip": self.chip, "cpu": self.cpu, "busy": self.chip_busy(), "free": shutil.disk_usage(self.root).free}
 
     def add(self, paths):
         """Queues exactly the files that were picked."""
         jobs = self.jobs()
-        made = self.made(jobs)
-        todo = [p for p in dict.fromkeys(paths) if p in self.files and self.state(p, self.files[p], jobs, made)[0] in ("can", "failed")
+        made, picture = self.made(jobs), self.picture()
+        todo = [p for p in dict.fromkeys(paths) if p in self.files and self.state(p, self.files[p], jobs, made, picture)[0] in ("can", "failed")
                 and not (p in jobs and jobs[p]["backup"])]      # never lose track of an original that is still kept
         if not todo:
             raise SourceError("None of these files can be made smaller.")
@@ -303,10 +381,28 @@ class Converter:
 
     # ----- converting -----
 
+    def chip_busy(self):
+        """How busy the running conversion keeps the chip, in percent since the last look. None if unknown."""
+        if not self.proc or self.proc.returncode is not None or not self.current or self.current["with"] == "cpu":
+            self.load = None
+            return None
+        now, spent = time.monotonic(), engine_time(self.proc.pid)
+        if spent is None:
+            return None
+        pid, at, before, last = self.load or (0, 0, 0, None)
+        if pid != self.proc.pid:
+            self.load = (self.proc.pid, now, spent, None)
+            return None
+        if now - at < 1:
+            return last                   # another open page just asked
+        last = max(0, min(100, round((spent - before) / (now - at) / 1e7)))
+        self.load = (pid, now, spent, last)
+        return last
+
     async def pick_encoder(self):
         """The graphics chip if it really works, else the processor."""
         for name in ("qsv", "vaapi"):
-            if not os.path.exists("/dev/dri/renderD128"):
+            if not os.path.exists(CHIP):
                 break
             before, filt, enc = ENCODERS[name]
             code, _, err = await run("ffmpeg", "-hide_banner", "-v", "error", *before, "-f", "lavfi", "-i", "testsrc2=s=1280x720:d=1",
@@ -320,6 +416,11 @@ class Converter:
         self.db.run("UPDATE jobs SET state='queued' WHERE state='running'")     # cut off by a restart
         shutil.rmtree(self.root / TMP, ignore_errors=True)
         try:
+            self.encoder = await self.pick_encoder()
+            if self.encoder != "cpu":
+                dev = "/sys/class/drm/renderD128/device"
+                self.chip = chip_name(text(dev + "/vendor"), os.path.basename(os.path.realpath(dev)), self.cpu)
+            log.info("converting uses %s", f"{self.chip} through {self.encoder}" if self.chip else "the processor")
             while True:
                 keep = self.db.settings()["keep_days"]
                 self.drop_originals(keep * 86400)
@@ -349,6 +450,8 @@ class Converter:
                     continue
                 log.info("convert %s: %s %s", j["path"], state, note)
                 self.db.run("UPDATE jobs SET state=?, note=?, at=? WHERE path=?", state, note, time.time(), j["path"])
+                if state == "skipped":
+                    self.db.run("UPDATE jobs SET after=? WHERE path=?", self.picture(), j["path"])
                 self.refresh(True)
         finally:
             if self.proc and self.proc.returncode is None:
@@ -367,22 +470,25 @@ class Converter:
             return "failed", "It is still downloading."
         if shutil.disk_usage(self.root).free < size + 2e9:
             return "failed", "There is not enough free space to convert it."
-        if self.encoder is None:
-            self.encoder = await self.pick_encoder()
         tmp = self.root / TMP
         tmp.mkdir(exist_ok=True)
         out = tmp / (hashlib.sha1(j["path"].encode()).hexdigest() + ".mkv")
-        quality = self.db.settings()["convert_quality"]
-        quality = quality if quality in QUALITY else 2
+        picture = self.picture()
         try:
             # HDR goes through the processor, which carries its brightness data over.
-            ways = ["cpu"] if info["hdr"] or self.encoder == "cpu" else [self.encoder, "cpu"]
-            for way in ways:
-                if info["length"] > 300 and await self.sample(src, info, way, quality, out) > size * (1 - MIN_SAVING):
-                    return "skipped", "would not get smaller"
-                if self.stopped:
-                    return "failed", "Stopped."
-                err = await self.encode(command(src, out, info, way, quality), j, info, way)
+            ways = [("cpu", False)]
+            if not info["hdr"] and self.encoder != "cpu":
+                ways = [(self.encoder, True), (self.encoder, False), *ways]
+            for way, chip_reads in ways:
+                q, expect = QUALITY[way][picture][0], 0
+                if info["length"] > 300:
+                    q, expect = await self.tune(src, info, way, picture, out, chip_reads)
+                    if self.stopped:
+                        return "failed", "Stopped."
+                    if expect > size * (1 - MIN_SAVING):
+                        return "skipped", "would not get much smaller"
+                log.info("converting %s with %s at %s, about %d MB", j["path"], way, q, expect / 1e6)
+                err = await self.encode(command(src, out, info, way, q, chip_reads), j, info, way)
                 if self.stopped:
                     return "failed", "Stopped."
                 if not err:
@@ -394,7 +500,7 @@ class Converter:
                 return "failed", err + " The original was left alone."
             after = out.stat().st_size
             if after > size * (1 - MIN_SAVING):
-                return "skipped", "would not get smaller"
+                return "skipped", "would not get much smaller"
             if src.stat().st_size != size:
                 return "failed", "The file changed while it was being converted."
             await self.stop_sharing(j["path"])
@@ -403,15 +509,27 @@ class Converter:
         finally:
             out.unlink(missing_ok=True)
 
-    async def sample(self, src, info, way, quality, out):
+    async def tune(self, src, info, way, picture, out, chip_reads=False):
+        """(quality number, expected size). Gives up quality in small steps, within limits, to reach the goal."""
+        q, worst = QUALITY[way][picture]
+        aim, expect = goal(info, picture), 0
+        for _ in range(3):
+            expect = await self.sample(src, info, way, q, out, chip_reads)
+            if self.stopped or not expect or not aim or expect <= aim * 1.1 or q >= worst:
+                break
+            q = min(worst, q + max(1, math.ceil(6 * math.log2(expect / aim))))    # 6 steps halve the size, roughly
+        return q, expect
+
+    async def sample(self, src, info, way, quality, out, chip_reads=False):
         """Rough size of the finished picture, from three short pieces. 0 if that did not work."""
-        self.current = {"name": src.name, "part": 0, "left": None, "with": way}
-        before, filt, enc = ENCODERS[way]
+        self.current = {"name": src.name, "part": 0, "left": None, "with": way, "testing": True}
+        _, filt, enc = ENCODERS[way]
+        before = start(way, chip_reads)
         total = 0
         for at in (0.2, 0.5, 0.8):
             self.proc = await asyncio.create_subprocess_exec(
                 "nice", "-n", "19", "ionice", "-c", "3", "ffmpeg", "-nostdin", "-v", "error", "-y", *before, "-ss", str(info["length"] * at), "-t", "10",
-                "-i", "file:" + str(src), "-map", f"0:v:{info['video']}", "-vf", filt, "-c:v", *enc(QUALITY[quality]), "-f", "matroska", "file:" + str(out),
+                "-i", "file:" + str(src), "-map", f"0:v:{info['video']}", "-vf", filt, "-c:v", *enc(quality), "-f", "matroska", "file:" + str(out),
                 stdin=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             if await self.proc.wait() or self.stopped:
                 return 0
@@ -423,7 +541,8 @@ class Converter:
         self.current = {"name": os.path.basename(j["path"]), "part": 0, "left": None, "with": way}
         self.proc = await asyncio.create_subprocess_exec("nice", "-n", "19", "ionice", "-c", "3", *cmd, stdin=asyncio.subprocess.DEVNULL,
                                                          stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        tail, began = [], time.monotonic()
+        tail, began, written = [], time.monotonic(), 0
+        total = info["length"] * info["fps"]
 
         async def errors():
             async for line in self.proc.stderr:
@@ -431,12 +550,17 @@ class Converter:
                 del tail[:-5]
 
         async def progress():
+            nonlocal written
             async for line in self.proc.stdout:
                 k, _, v = line.decode().strip().partition("=")
-                if k == "out_time_us" and v.isdigit():
-                    part = min(int(v) / 1e6 / info["length"], 1)
+                if k == "total_size" and v.isdigit():
+                    written = int(v)
+                # Counted in frames: with subtitles in the file, ffmpeg does not say which minute it is at.
+                if k == "frame" and v.strip().isdigit() and total:
+                    part = min(int(v) / total, 1)
                     spent = time.monotonic() - began
-                    self.current.update(part=part, left=round(spent / part - spent) if part > 0.005 else None)
+                    self.current.update(part=part, left=round(spent / part - spent) if part > 0.005 else None,
+                                        size=round(written / part) if part > 0.05 else None)
         try:
             await asyncio.gather(errors(), progress())
             code = await self.proc.wait()
