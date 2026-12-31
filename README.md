@@ -1,0 +1,94 @@
+# Aniarr
+
+Search torrent sites by keyword, get whole seasons as packs, then fill in the missing episodes. One container, with qBittorrent built in.
+
+## Start it
+
+You need Docker (Docker Desktop on Windows and Mac). Save this as `docker-compose.yml` in an empty folder and fill in `APP_PASSWORD`:
+
+```yaml
+services:
+  aniarr:
+    image: ghcr.io/fudgeamin99/aniarr:latest
+    container_name: aniarr
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      APP_PASSWORD: ""        # required: the password for the web page
+      PUID: 1000              # who owns the files; on Linux, run `id` to see yours
+      PGID: 1000
+      TZ: UTC
+      BT_PORT: 6881
+    ports:
+      - "8080:8080"           # web page
+      - "6881:6881/tcp"       # torrent traffic
+      - "6881:6881/udp"
+    volumes:
+      - ./config:/config
+      - ./downloads:/downloads
+```
+
+Then run:
+
+    docker compose up -d
+
+Open http://localhost:8080. Any user name works, with your password.
+
+nekoBT is already set up. It works without an API key; you can add yours in Settings.
+
+To change `BT_PORT`, change it in all three places: the setting and both sides of the two port lines.
+
+### Update
+
+    docker compose pull
+    docker compose up -d
+
+### Run it from the source code
+
+The `docker-compose.yml` in this repository reads its settings from a `.env` file, so your password stays out of Git.
+
+    git clone https://github.com/Fudgeamin99/Aniarr.git
+    cd Aniarr
+    cp .env.example .env
+
+Set `APP_PASSWORD` in `.env`, then build and start it:
+
+    docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+
+### Publish the image
+
+Every push to `main` runs the tests and publishes `ghcr.io/fudgeamin99/aniarr:latest` for Intel/AMD and ARM computers. A tag such as `v1.0.0` also publishes that version.
+
+GitHub makes the first image private. To let others pull it, open the package from your GitHub profile, go to Package settings and change the visibility to Public.
+
+## How it picks
+
+1. It looks for a pack for every season you selected that has nothing yet. A pack must hold at least 80% of the season's aired episodes.
+2. Then it gets the missing episodes one by one. If only a pack has them, it downloads just the files you need.
+3. It repeats this on a timer, so new episodes of a selected season arrive as they air.
+4. A download that never starts is swapped for another release after a day.
+
+Aniarr opens each torrent's file list to check what is really inside, so a pack that lacks an episode does not count as complete.
+
+## Other sites
+
+nekoBT only covers anime. For other TV and movies, add any site with a Torznab address in Settings. Prowlarr and Jackett can give you one for most sites. If they run on the same computer, use `host.docker.internal` (Docker Desktop) or the computer's network address instead of `localhost`.
+
+## Files
+
+    downloads/TV/<show>/Season 01/
+    downloads/Movies/
+    downloads/Other/          magnets and .torrent files you add yourself
+
+## Good to know
+
+- Episode lists come from TVmaze. If a site numbers seasons differently, some episodes may show as missing. You can still download them from Search.
+- If a show is not found on a site, add its other name (such as the Japanese title) on the show's page.
+- The page uses plain HTTP. Keep it on your home network, or put it behind an HTTPS proxy.
+- For better speeds, forward `BT_PORT` on your router.
+- Torrenting uploads as well as downloads, and other people in the swarm can see your IP address. Use it for things you have the right to download and share.
+
+## Tests
+
+    pip install fastapi httpx uvicorn pytest
+    python -m pytest

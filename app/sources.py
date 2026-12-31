@@ -1,0 +1,303 @@
+"""Outside services: Torznab torrent sites, TVmaze episode lists, bundled qBittorrent."""
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import re
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, urljoin, urlsplit
+
+import httpx
+
+UA = {"User-Agent": "Aniarr/1.0"}
+
+
+class SourceError(Exception):
+    """Message is safe to show to the user."""
+
+
+# ---------- torrent files and magnets ----------
+
+def _bskip(b, i):
+    """Index just past the bencoded value at i."""
+    c = b[i:i + 1]
+    if c == b"i":
+        return b.index(b"e", i) + 1
+    if c in (b"l", b"d"):
+        i += 1
+        while b[i:i + 1] != b"e":
+            i = _bskip(b, i)
+        return i + 1
+    j = b.index(b":", i)
+    n = int(b[i:j])
+    if n < 0 or j + 1 + n > len(b):
+        raise ValueError("bad length")
+    return j + 1 + n
+
+
+def _bdict(b, i):
+    """{key: (start, end)} for the bencoded dict at i."""
+    if b[i:i + 1] != b"d":
+        raise ValueError("not a dict")
+    i += 1
+    out = {}
+    while b[i:i + 1] != b"e":
+        k_end = _bskip(b, i)
+        key = b[b.index(b":", i) + 1:k_end]
+        v_end = _bskip(b, k_end)
+        out[key] = (k_end, v_end)
+        i = v_end
+    return out
+
+
+def torrent_info(data: bytes):
+    """(infohash, name) of a .torrent file."""
+    try:
+        s, e = _bdict(data, 0)[b"info"]
+        info = _bdict(data, s)
+        ns, ne = info[b"name"]
+        name = data[data.index(b":", ns) + 1:ne].decode("utf-8", "replace")
+        if b"pieces" in info:
+            return hashlib.sha1(data[s:e]).hexdigest(), name
+        return hashlib.sha256(data[s:e]).hexdigest()[:40], name   # v2-only torrents
+    except (ValueError, KeyError, IndexError, RecursionError):
+        raise SourceError("That is not a valid .torrent file.")
+
+
+def magnet_info(uri: str):
+    q = parse_qs(urlsplit(uri).query)
+    for xt in q.get("xt", []):
+        m = re.fullmatch(r"urn:btih:([0-9a-fA-F]{40}|[A-Za-z2-7]{32})", xt)
+        if m:
+            h = m.group(1)
+            if len(h) == 32:
+                h = base64.b32decode(h.upper()).hex()
+            return h.lower(), (q.get("dn") or [h.lower()])[0]
+        m = re.fullmatch(r"urn:btmh:1220([0-9a-fA-F]{64})", xt)
+        if m:
+            return m.group(1)[:40].lower(), (q.get("dn") or [m.group(1)[:40]])[0]
+    raise SourceError("That is not a valid magnet link.")
+
+
+# ---------- Torznab ----------
+
+class Torznab:
+    def __init__(self, transport=None):
+        self.http = httpx.AsyncClient(timeout=30, headers=UA, transport=transport)
+        self.last = {}
+        self.locks = {}
+
+    async def _get(self, ix, params):
+        # One request a second per site, so a big show does not hammer anyone.
+        lock = self.locks.setdefault(ix["url"], asyncio.Lock())
+        async with lock:
+            wait = self.last.get(ix["url"], 0) + 1 - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self.last[ix["url"]] = time.monotonic()
+            if ix.get("apikey"):
+                params = {**params, "apikey": ix["apikey"]}
+            try:
+                r = await self.http.get(ix["url"], params=params, follow_redirects=True)
+            except httpx.InvalidURL:
+                raise SourceError("That address is not valid.")
+            except httpx.HTTPError as e:
+                raise SourceError(f"Could not reach the site ({type(e).__name__}).")
+        if r.status_code in (401, 403):
+            raise SourceError(f"The site refused the request ({r.status_code}). Check the API key.")
+        if r.status_code == 429:
+            raise SourceError("The site says there were too many requests. It will be tried again later.")
+        if r.status_code >= 400:
+            raise SourceError(f"The site answered with error {r.status_code}.")
+        if b"<!DOCTYPE" in r.content[:2000] or b"<!ENTITY" in r.content[:2000]:
+            raise SourceError("The site did not answer with a Torznab feed.")
+        try:
+            root = ET.fromstring(r.content)
+        except ET.ParseError:
+            raise SourceError("The site did not answer with a Torznab feed.")
+        if root.tag == "error":
+            raise SourceError(f"The site said: {root.get('description', 'unknown error')}")
+        return root
+
+    async def caps(self, ix):
+        root = await self._get(ix, {"t": "caps"})
+        if root.tag != "caps":
+            raise SourceError("The site did not answer with a Torznab feed.")
+        cats = [int(c.get("id")) for tag in ("category", "subcat") for c in root.iter(tag)
+                if (c.get("id") or "").isdigit()]
+        tv = root.find("./searching/tv-search")
+        tvdb = tv is not None and tv.get("available") == "yes" and "tvdbid" in (tv.get("supportedParams") or "")
+        return {"cats": cats, "tvdb": tvdb}
+
+    async def search(self, ix, cats=None, **params):
+        have = json.loads(ix["caps"] or "{}").get("cats") or []
+        if cats:
+            use = [c for c in have if any(c == w or (w % 1000 == 0 and c // 1000 == w // 1000) for w in cats)]
+            if have and not use:
+                return []
+            params["cat"] = ",".join(map(str, use or cats))
+        params.setdefault("t", "search")
+        root = await self._get(ix, {**params, "extended": 1, "limit": 100})
+        return [x for x in (self._item(i, ix) for i in root.iter("item")) if x]
+
+    @staticmethod
+    def _item(item, ix):
+        attrs, cats = {}, []
+        for el in item:
+            if el.tag.endswith("}attr"):
+                n, v = (el.get("name") or "").lower(), el.get("value") or ""
+                if n == "category":
+                    cats.append(v)
+                attrs[n] = v
+        enc = item.find("enclosure")
+        link = attrs.get("magneturl") or (enc.get("url") if enc is not None else "") or item.findtext("link") or ""
+        title = (item.findtext("title") or "").strip()
+        if not title or not re.match(r"(magnet:|https?://|/)", link):
+            return None
+        h = attrs.get("infohash", "").lower()
+        if link.startswith("magnet:"):
+            try:
+                h = magnet_info(link)[0]
+            except SourceError:
+                return None
+
+        def num(*vals):
+            for v in vals:
+                if v and str(v).isdigit():
+                    return int(v)
+            return None
+        cats += [c.text or "" for c in item.findall("category")]
+        return {
+            "title": title, "link": urljoin(ix["url"], link), "hash": h, "site": ix["name"],
+            "size": num(item.findtext("size"), attrs.get("size"), enc.get("length") if enc is not None else None) or 0,
+            "seeds": num(attrs.get("seeders")),
+            "movie": any(c.startswith("2") and len(c) >= 4 and c.isdigit() for c in cats),
+        }
+
+    async def resolve(self, link):
+        """Follow a download link to a magnet string or .torrent bytes."""
+        for _ in range(6):
+            if link.startswith("magnet:"):
+                return link
+            try:
+                r = await self.http.get(link)
+            except (httpx.HTTPError, httpx.InvalidURL) as e:
+                raise SourceError(f"Could not fetch the torrent ({type(e).__name__}).")
+            if r.is_redirect:
+                link = urljoin(link, r.headers.get("location", ""))
+                if not re.match(r"(magnet:|https?://)", link):
+                    break
+                continue
+            if r.status_code != 200:
+                raise SourceError(f"The site would not hand over the torrent ({r.status_code}).")
+            return r.content
+        raise SourceError("The download link did not lead to a torrent.")
+
+
+# ---------- TVmaze ----------
+
+class TVMaze:
+    BASE = os.environ.get("TVMAZE_URL", "https://api.tvmaze.com")
+
+    def __init__(self, transport=None):
+        self.http = httpx.AsyncClient(timeout=20, headers=UA, transport=transport)
+
+    async def _get(self, path, **params):
+        for attempt in range(3):
+            try:
+                r = await self.http.get(self.BASE + path, params=params)
+            except httpx.HTTPError as e:
+                raise SourceError(f"Could not reach TVmaze for episode lists ({type(e).__name__}).")
+            if r.status_code == 429:
+                await asyncio.sleep(3 * (attempt + 1))
+                continue
+            if r.status_code != 200:
+                raise SourceError(f"TVmaze answered with error {r.status_code}.")
+            return r.json()
+        raise SourceError("TVmaze is busy. Try again in a moment.")
+
+    @staticmethod
+    def _brief(s):
+        return {"id": s["id"], "name": s["name"], "year": (s.get("premiered") or "")[:4],
+                "ended": s.get("status") == "Ended", "image": (s.get("image") or {}).get("medium") or "",
+                "tvdb": (s.get("externals") or {}).get("thetvdb"), "url": s.get("url") or ""}
+
+    async def find(self, q):
+        return [self._brief(x["show"]) for x in (await self._get("/search/shows", q=q))[:4]]
+
+    async def show(self, sid):
+        s, eps, akas = await asyncio.gather(
+            self._get(f"/shows/{sid}"), self._get(f"/shows/{sid}/episodes"), self._get(f"/shows/{sid}/akas"))
+        out = self._brief(s)
+        out["akas"] = [a["name"] for a in akas if a.get("name")]
+        # Names worth sending to a search box: the original-language one, if it is in Latin letters.
+        out["search_akas"] = [a["name"] for a in akas if a.get("name", "").isascii()
+                              and (a.get("country") is None or a["country"].get("code") == "JP")][:2]
+        out["episodes"] = [{"s": e["season"], "e": e["number"], "name": e.get("name") or "", "air": e.get("airstamp") or ""}
+                           for e in eps if e.get("number") is not None]
+        return out
+
+
+def aired(ep, now=None):
+    if not ep["air"]:
+        return False
+    try:
+        return datetime.fromisoformat(ep["air"].replace("Z", "+00:00")) <= (now or datetime.now(timezone.utc))
+    except ValueError:
+        return False
+
+
+# ---------- qBittorrent ----------
+
+class QBit:
+    def __init__(self, base="http://127.0.0.1:8081", transport=None):
+        self.http = httpx.AsyncClient(base_url=base + "/api/v2", timeout=20, transport=transport, trust_env=False)
+
+    async def _req(self, method, path, **kw):
+        try:
+            r = await self.http.request(method, path, **kw)
+        except httpx.HTTPError:
+            raise SourceError("The download engine is still starting. Try again in a few seconds.")
+        if r.status_code == 404:
+            return None
+        if r.status_code >= 400:
+            raise SourceError(f"The download engine answered with error {r.status_code}.")
+        return r
+
+    async def version(self):
+        r = await self._req("GET", "/app/version")
+        return r.text if r else ""
+
+    async def list(self):
+        r = await self._req("GET", "/torrents/info")
+        return {t["hash"]: t for t in r.json()}
+
+    async def transfer(self):
+        return (await self._req("GET", "/transfer/info")).json()
+
+    async def files(self, h):
+        r = await self._req("GET", "/torrents/files", params={"hash": h})
+        return r.json() if r else []
+
+    async def add(self, payload, savepath, flat):
+        data = {"savepath": savepath, "autoTMM": "false", "contentLayout": "NoSubfolder" if flat else "Original"}
+        if isinstance(payload, str):
+            # Sent as multipart like a file upload, which every version accepts.
+            r = await self._req("POST", "/torrents/add", files={"urls": (None, payload), **{k: (None, v) for k, v in data.items()}})
+        else:
+            r = await self._req("POST", "/torrents/add", data=data,
+                                files={"torrents": ("a.torrent", payload, "application/x-bittorrent")})
+        if r is None or r.text.strip().startswith("Fail"):
+            raise SourceError("The download engine would not take this torrent.")
+
+    async def skip_files(self, h, indexes):
+        await self._req("POST", "/torrents/filePrio", data={"hash": h, "id": "|".join(map(str, indexes)), "priority": 0})
+
+    async def act(self, h, action):
+        await self._req("POST", f"/torrents/{action}", data={"hashes": h})
+
+    async def delete(self, h, files):
+        await self._req("POST", "/torrents/delete", data={"hashes": h, "deleteFiles": "true" if files else "false"})
