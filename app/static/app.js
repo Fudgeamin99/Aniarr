@@ -2,6 +2,7 @@
 const main = document.getElementById("main");
 let timer, page = 0;              // page: goes up on each visit, so late answers are dropped
 let last = { q: "", type: "all", data: null };
+let shelf = { sort: "new", n: 10 };
 
 // Build elements from text only. Release names come from strangers, so nothing is ever parsed as HTML.
 function h(tag, props, ...kids) {
@@ -63,7 +64,9 @@ function searchPage() {
   async function go() {
     const id = ++n;
     last.q = q.value.trim();
-    if (!last.q) return q.focus();
+    if (last.about && last.about.title !== last.q) last.about = null;
+    if (!last.q) { last.data = null; q.focus(); return browse(out); }
+    clearTimeout(timer);
     out.replaceChildren(h("p", { class: "soft" }, "Searching…"));
     try {
       const d = await api("search?" + new URLSearchParams({ q: last.q, type: last.type }));
@@ -78,12 +81,64 @@ function searchPage() {
       h("h1", {}, h("label", { for: "q" }, "What are you looking for?")),
       h("div", { class: "row" }, q, h("button", { class: "big main" }, "Search")), types),
     out);
-  if (last.data) results(out, last.data); else q.focus();
+  if (last.data) results(out, last.data);
+  else if (last.q) go();
+  else { q.focus({ preventScroll: true }); browse(out); }
+}
+
+// The shelf of titles that are on nekoBT now.
+function browse(out) {
+  const mine = page;
+  let run = 0;
+  const grid = h("div", { class: "cards" }), note = h("p", { class: "soft", role: "status" }, "Loading what is on nekoBT…");
+  const more = h("button", { hidden: true, onclick: act(async () => { shelf.n += 10; await load(); }) }, "Show more");
+  const tabs = h("div", { class: "row", role: "group", "aria-label": "Order" });
+  const drawTabs = () => tabs.replaceChildren(...[["new", "Newest"], ["popular", "Most shared"]].map(([k, l]) =>
+    h("button", { type: "button", "aria-pressed": String(shelf.sort === k), onclick: () => { shelf = { sort: k, n: 10 }; drawTabs(); grid.replaceChildren(); more.hidden = true; note.textContent = "Loading what is on nekoBT…"; load(); } }, l)));
+  const shown = () => mine === page && out.contains(grid);
+  const drawn = new Map();
+  async function load() {
+    const id = ++run;
+    clearTimeout(timer);
+    let d;
+    try { d = await api("browse?" + new URLSearchParams(shelf)); } catch (e) { if (id === run && shown()) note.textContent = e.message; return; }
+    if (id !== run || !shown()) return;
+    if (d.off) return out.replaceChildren();
+    note.textContent = d.items.length ? "" : "Nothing to show right now.";
+    d.items.forEach((c, i) => {
+      const key = JSON.stringify(c), old = grid.children[i];
+      if (old && drawn.get(old) === key) return;          // leave finished cards alone, so they do not flicker
+      const el = card(c);
+      drawn.set(el, key);
+      if (old) { const f = old.contains(document.activeElement); old.replaceWith(el); if (f) el.focus(); } else grid.append(el);
+    });
+    more.hidden = !d.more;
+    if (d.items.some((c) => c.pending)) timer = setTimeout(load, 1500);
+  }
+  drawTabs();
+  out.replaceChildren(h("div", { class: "row" }, h("h2", { class: "grow" }, "On nekoBT now"), tabs), note, grid, h("div", {}, more));
+  load();
+}
+
+function card(c) {
+  const art = h("div", { class: "art" + (c.pending ? " wait" : "") }, h("span", { "aria-hidden": "true" }, c.pending ? "" : c.title));
+  if (c.image) art.append(h("img", { src: c.image, alt: "", loading: "lazy", referrerpolicy: "no-referrer", onerror: (e) => e.target.remove() }));
+  return h("a", { class: "card", href: "#media/" + c.id }, art, h("strong", {}, c.title), h("span", { class: "soft small" }, c.note || String(c.year)));
+}
+
+// A card leads to the show page, or to a search when there is no episode list (movies, for example).
+async function mediaPage(id) {
+  const mine = page, d = await api("media/" + id);
+  if (mine !== page) return;
+  if (!d.show) last = { q: d.title, type: "all", data: null, about: d };
+  location.replace(d.show ? "#show/" + d.show : "#search");
 }
 
 function results(out, d) {
   const of = (k) => d.releases.filter((r) => r.kind === k);
   const kids = d.errors.map((e) => h("p", { class: "bad" }, e));
+  if (last.about) kids.unshift(h("div", { class: "box row top" }, poster(last.about.image, true), h("div", { class: "grow stack" },
+    h("h2", {}, last.about.title), last.about.year && h("p", { class: "soft" }, String(last.about.year)), description(last.about.text))));
   if (d.shows.length) kids.push(h("h2", {}, d.shows.length > 1 ? "Matching shows" : "Matching show"), ...d.shows.map((s) =>
     h("div", { class: "box row" }, poster(s.image),
       h("div", { class: "grow" }, h("strong", {}, s.name), h("div", { class: "soft" }, s.year || "")),
@@ -106,19 +161,33 @@ function results(out, d) {
   out.replaceChildren(...kids);
 }
 
-const credit = (url) => h("p", { class: "soft small" }, "Show details from ", h("a", { href: url || "https://www.tvmaze.com", rel: "noopener", target: "_blank" }, "TVmaze"));
+const credit = (url) => h("p", { class: "soft small" }, url ? "Episode list from " : "Show details from ", h("a", { href: url || "https://www.tvmaze.com", rel: "noopener", target: "_blank" }, "TVmaze"));
 
 function table(rows) {
   return h("div", { class: "scroll" }, h("table", {},
-    h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Release"), h("th", { scope: "col" }, "Quality"), h("th", { scope: "col", class: "num" }, "Size"),
+    h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Release"), h("th", { scope: "col" }, "Quality"), h("th", { scope: "col" }, "Audio"), h("th", { scope: "col", class: "num" }, "Size"),
       h("th", { scope: "col", class: "num" }, "Seeds"), h("th", { scope: "col" }, h("span", { class: "sr" }, "Action")))),
     h("tbody", {}, rows.map((r) => h("tr", {},
       h("th", { scope: "row" }, r.title, h("div", { class: "soft small" }, r.site)),
-      h("td", {}, r.resolution ? r.resolution + "p" : ""), h("td", { class: "num" }, size(r.size)), h("td", { class: "num" }, r.seeds == null ? "?" : String(r.seeds)),
+      h("td", {}, r.resolution ? r.resolution + "p" : ""), h("td", {}, r.audio), h("td", { class: "num" }, size(r.size)), h("td", { class: "num" }, r.seeds == null ? "?" : String(r.seeds)),
       h("td", {}, h("button", { onclick: act(async (b) => {
-        await api("grab", "POST", { id: r.id });
+        const g = await api("grab", "POST", { id: r.id });
+        if (g.warning) toast("Added. " + g.warning);
         b.replaceWith(h("span", { class: "soft" }, "Added"));
       }) }, "Download")))))));
+}
+
+// Long descriptions start folded.
+function description(text) {
+  if (!text) return null;
+  const p = h("p", { class: "about" }, text);
+  if (text.length < 320) return p;
+  p.classList.add("fold");
+  const b = h("button", { type: "button", class: "link", "aria-expanded": "false", onclick: () => {
+    const open = !p.classList.toggle("fold");
+    b.textContent = open ? "Show less" : "Read more"; b.setAttribute("aria-expanded", String(open));
+  } }, "Read more");
+  return h("div", {}, p, b);
 }
 
 // ---------- shows ----------
@@ -128,7 +197,7 @@ async function showsPage() {
   if (mine !== page) return;
   main.replaceChildren(h("h1", {}, "Shows"), list.length ? h("div", { class: "stack" }, list.map((s) =>
     h("div", { class: "box row" }, poster(s.image),
-      h("div", { class: "grow" }, h("strong", {}, s.name), h("div", { class: "soft" }, s.have + " of " + plural(s.want, "episode")), h("div", { class: "soft" }, s.status)),
+      h("div", { class: "grow" }, h("strong", {}, s.name), h("div", { class: "soft" }, s.have + " of " + plural(s.want, "episode")), h("div", { class: "soft" }, s.status), s.warning && h("div", { class: "bad" }, s.warning)),
       h("a", { class: "btn", href: "#show/" + s.id }, "Open"))))
     : h("p", { class: "soft" }, "Nothing here yet. ", h("a", { href: "#search" }, "Search for a show"), " and choose its seasons."));
 }
@@ -140,6 +209,7 @@ async function showPage(id) {
   const on = new Set(d.seasons.filter((s) => s.on).map((s) => s.n));
   const names = h("input", { id: "names", value: d.aliases.join(", ") });
   const status = h("p", { role: "status", class: "soft" });
+  const warning = h("p", { role: "status", class: "warn" });
   const list = h("div", { class: "stack" });
   const getBtn = h("button", { class: "main", onclick: act(async () => {
     if (!on.size) throw new Error("Select at least one season.");
@@ -152,9 +222,23 @@ async function showPage(id) {
     location.hash = "shows";
   }) }, "Stop tracking");
   const label = { done: "downloaded", getting: "downloading", missing: "missing", upcoming: "not aired", removed: "removed" };
+  const cover = h("div", {}, poster(d.image, true)), about = h("div", { class: "stack" });
+  api("shows/" + id + "/about").then((a) => {
+    if (mine !== page) return;
+    if (a.image) {
+      const img = poster(a.image, true);
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => cover.replaceChildren(poster(d.image, true)), { once: true });
+      cover.replaceChildren(img);
+    }
+    const facts = [a.score ? "Scored " + a.score + " out of 10" : "", a.genres.join(", ")].filter(Boolean).join(". ");
+    about.replaceChildren(...[facts && h("p", { class: "soft" }, facts), description(a.text),
+      a.source && h("p", { class: "soft small" }, "Details from ", a.url ? h("a", { href: a.url, target: "_blank", rel: "noopener" }, a.source) : a.source)].filter(Boolean));
+  }).catch(() => { /* the page works without it */ });
   let drawn = "";
   function draw() {
     status.textContent = d.status || "Finds a pack for each season first, then the missing episodes.";
+    warning.textContent = d.warning;
     stop.hidden = !d.tracked;
     if (drawn === JSON.stringify(d.seasons)) return;     // keep keyboard focus while polling
     const focus = document.activeElement?.dataset?.season;
@@ -175,8 +259,8 @@ async function showPage(id) {
     if (mine === page) { d = x; draw(); }
   }
   main.replaceChildren(
-    h("div", { class: "row" }, poster(d.image, true), h("div", { class: "grow stack" }, h("h1", {}, d.name),
-      h("p", { class: "soft" }, [d.year, plural(d.seasons.length, "season")].filter(Boolean).join(", ")), h("div", { class: "row" }, getBtn, stop), status)),
+    h("div", { class: "row top" }, cover, h("div", { class: "grow stack" }, h("h1", {}, d.name),
+      h("p", { class: "soft" }, [d.year, plural(d.seasons.length, "season")].filter(Boolean).join(", ")), about, h("div", { class: "row" }, getBtn, stop), status, warning)),
     list,
     h("div", { class: "row legend soft small" }, Object.entries(label).map(([k, v]) => h("span", { class: "row" }, h("span", { class: "ep " + k }), v[0].toUpperCase() + v.slice(1)))),
     h("div", { class: "field" }, h("label", { for: "names" }, "Other names to search for, separated by commas"), names,
@@ -190,7 +274,7 @@ async function showPage(id) {
 
 async function downloadsPage() {
   const mine = page;
-  const totals = h("span", { class: "soft" }), list = h("div", {});
+  const totals = h("span", { class: "soft" }), port = h("p", { class: "soft small" }), list = h("div", {});
   const magnet = h("input", { id: "magnet", class: "grow", placeholder: "Paste a magnet link", autocomplete: "off" });
   const file = h("input", { type: "file", accept: ".torrent", hidden: true, onchange: async () => {
     try { for (const f of file.files) await api("add/file", "POST", f); toast("Added."); refresh(); } catch (e) { toast(e.message); }
@@ -220,7 +304,7 @@ async function downloadsPage() {
       cur = x;
       const [text, bad] = line(x);
       info.className = bad ? "bad" : "soft";
-      info.textContent = (kind[x.kind] || "") + text;
+      info.textContent = (kind[x.kind] || "") + (x.no_dub ? "Japanese audio, no English dub found. " : "") + text;
       fill.style.width = x.progress * 100 + "%";
       bar.setAttribute("aria-valuenow", Math.floor(x.progress * 100));
       pause.textContent = /^(stopped|paused)/.test(x.state) ? "Resume" : "Pause";
@@ -232,6 +316,7 @@ async function downloadsPage() {
     try { d = await api("downloads"); } catch (e) { totals.textContent = e.message; return; }
     if (mine !== page) return;
     totals.textContent = "Down " + speed(d.down) + ", up " + speed(d.up) + ", " + size(d.free) + " free";
+    port.textContent = d.open || !d.items.length ? "" : "Nobody has connected to you on port " + d.port + " yet. If this message stays, forward that port on your router (TCP and UDP) to this machine for the best speeds.";
     const live = new Set(d.items.map((t) => t.hash));
     for (const [k, r] of rows) if (!live.has(k)) { r.el.remove(); rows.delete(k); }
     list.querySelector(".none")?.remove();
@@ -244,7 +329,7 @@ async function downloadsPage() {
     if (!d.items.length) list.append(h("p", { class: "soft none" }, "Nothing is downloading."));
   }
   main.replaceChildren(
-    h("div", { class: "row" }, h("h1", { class: "grow" }, "Downloads"), totals),
+    h("div", { class: "row" }, h("h1", { class: "grow" }, "Downloads"), totals), port,
     h("form", { class: "row", onsubmit: async (e) => {
       e.preventDefault();
       try { await api("add/magnet", "POST", { magnet: magnet.value }); magnet.value = ""; toast("Added."); refresh(); } catch (x) { toast(x.message); }
@@ -270,6 +355,14 @@ function removeDialog(t, post) {
 
 // ---------- settings ----------
 
+function siteState(i) {
+  if (i.error) return h("div", { class: "state bad", role: "status" }, h("span", { class: "dot" }), "Not working. " + i.error);
+  if (!i.checked) return h("div", { class: "state soft", role: "status" }, h("span", { class: "dot" }), "Not tested yet");
+  const m = Math.floor((Date.now() / 1000 - i.checked) / 60);
+  const ago = m < 1 ? "just now" : m < 60 ? plural(m, "minute") + " ago" : m < 1440 ? plural(Math.round(m / 60), "hour") + " ago" : plural(Math.round(m / 1440), "day") + " ago";
+  return h("div", { class: "state good", role: "status" }, h("span", { class: "dot" }), "Working, answered in " + i.ping + " ms, tested " + ago);
+}
+
 async function settingsPage() {
   const mine = page, d = await api("settings");
   if (mine !== page) return;
@@ -281,9 +374,15 @@ async function settingsPage() {
   const site = (i) => {
     const key = h("input", { type: "password", class: "grow", "aria-label": "API key for " + i.name, placeholder: i.key ? "API key saved" : "API key, if you have one", autocomplete: "off" });
     return h("div", { class: "box stack" },
-      h("div", {}, h("strong", {}, i.name), h("div", { class: "soft small" }, i.url), i.error && h("div", { class: "bad" }, i.error)),
+      h("div", {}, h("strong", {}, i.name), h("div", { class: "soft small" }, i.url), siteState(i)),
       h("div", { class: "row" }, key,
-        h("button", { onclick: act(async () => { await api("sites/" + i.id, "POST", { apikey: key.value || null }); toast(i.name + " is working."); route(); }) }, "Save and test"),
+        h("button", { onclick: act(async (b) => {
+          const line = b.closest(".box").querySelector(".state");
+          line.className = "state soft"; line.textContent = "Testing…";
+          try { const r = await api("sites/" + i.id, "POST", { apikey: key.value || null }); if (key.value) { key.value = ""; key.placeholder = "API key saved"; }
+            line.replaceWith(siteState({ ping: r.ping, checked: Date.now() / 1000 }));
+          } catch (e) { line.replaceWith(siteState({ error: e.message })); }
+        }) }, "Save and test"),
         h("button", { onclick: act(async () => { if (confirm("Remove " + i.name + "?")) { await api("sites/" + i.id, "DELETE"); route(); } }) }, "Remove")));
   };
   main.replaceChildren(h("div", { class: "cols" },
@@ -301,14 +400,52 @@ async function settingsPage() {
       e.preventDefault();
       try { await api("settings", "POST", Object.fromEntries(Object.keys(s).map((k) => [k, val(k)]))); toast("Saved."); } catch (x) { toast(x.message); }
     } }, h("h1", {}, "Picking releases"),
-      pick("resolution", "Preferred quality", [[720, "720p"], [1080, "1080p"], [2160, "2160p (4K)"]]),
+      pick("resolution", "Quality", [[0, "Highest available"], [1080, "Up to 1080p"], [720, "Up to 720p"]]),
+      h("p", { class: "soft small" }, "It takes the best quality it can find and goes down one step at a time until something turns up."),
+      pick("dub", "Anime audio", [[1, "English dub first, then Japanese"], [0, "No preference"]]),
+      h("p", { class: "soft small" }, "English comes before quality: a 1080p dub wins over a 2160p Japanese release."),
       text("min_seeds", "Fewest seeds to accept", { type: "number", min: 0, value: s.min_seeds }),
       pick("pack_wait_hours", "Wait for a pack before getting single episodes", [[0, "Don't wait"], [24, "1 day"], [72, "3 days"], [168, "1 week"]]),
       pick("interval_minutes", "Check for missing episodes every", [[30, "30 minutes"], [120, "2 hours"], [720, "12 hours"]]),
       pick("stall_hours", "Swap a download that never starts after", [[6, "6 hours"], [24, "1 day"], [72, "3 days"], [0, "Never"]]),
       text("skip_words", "Skip releases containing", { value: s.skip_words }),
-      h("div", {}, h("button", { class: "main" }, "Save")))));
+      h("div", {}, h("button", { class: "main" }, "Save"))),
+    updateBox()));
 }
+
+// ---------- updates ----------
+
+function updateBox() {
+  const box = h("div", { class: "stack" });
+  const section = h("section", { class: "stack" }, h("h1", {}, "Updates"), box);
+  function draw(u) {
+    document.getElementById("update").hidden = !u.latest || u.failed;
+    const again = h("button", { onclick: act(async () => draw(await api("update?force=true"))) }, "Check again");
+    const mine = "You have build " + u.build + ".";
+    if (u.source) return box.replaceChildren(h("p", { class: "soft" }, "This copy was built from source, so it does not update itself."));
+    if (u.error) return box.replaceChildren(h("p", {}, mine), h("p", { class: "bad" }, u.error), h("div", {}, again));
+    if (!u.latest) return box.replaceChildren(h("p", {}, mine + " It is the newest."), h("div", {}, again));
+    const news = h("p", {}, "Build " + u.latest + " is available: " + u.notes);
+    if (u.failed) return box.replaceChildren(h("p", {}, mine), h("p", { class: "bad" }, "Build " + u.latest + " did not start, so Aniarr went back to this one. Wait for the next build."), h("div", {}, again));
+    if (u.image) return box.replaceChildren(news, h("p", {}, mine + " This update changes the container itself, so it cannot be installed from here. In your Docker app, pull the newest image and redeploy."), h("div", {}, again));
+    const go = h("button", { class: "main", onclick: act(async () => {
+      const r = await api("update", "POST");
+      box.replaceChildren(h("p", { role: "status" }, "Installing build " + r.build + ". Aniarr restarts by itself. Your downloads continue afterwards."));
+      for (let i = 0; i < 60; i++) {
+        await new Promise((ok) => setTimeout(ok, 2000));
+        const now = await api("update").catch(() => null);
+        if (now && now.build === r.build) return location.reload();
+        if (now && now.build !== r.build && i > 4) { const x = await api("update?force=true").catch(() => null); if (x && x.failed) return draw(x); }
+      }
+      box.replaceChildren(h("p", { class: "bad" }, "This is taking longer than expected. Reload the page in a minute."));
+    }) }, "Update now");
+    box.replaceChildren(news, h("p", { class: "soft" }, mine), h("div", {}, go));
+  }
+  box.append(h("p", { class: "soft" }, "Checking for updates…"));
+  api("update").then(draw, (e) => box.replaceChildren(h("p", { class: "bad" }, e.message)));
+  return section;
+}
+api("update").then((u) => { document.getElementById("update").hidden = !u.latest || u.failed; }, () => {});
 
 // ---------- pages ----------
 
@@ -326,10 +463,17 @@ async function route() {
   const mine = ++page;
   const [name, arg] = (location.hash.slice(1) || "search").split("/");
   document.querySelectorAll("nav a").forEach((a) => {
-    if (a.hash.slice(1) === (name === "show" ? "shows" : name)) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+    if (a.hash.slice(1) === (name === "show" ? "shows" : name === "media" ? "search" : name)) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   });
-  try { await ({ search: searchPage, shows: showsPage, show: showPage, downloads: downloadsPage, settings: settingsPage }[name] || searchPage)(arg); }
+  try { await ({ search: searchPage, shows: showsPage, show: showPage, media: mediaPage, downloads: downloadsPage, settings: settingsPage }[name] || searchPage)(arg); }
   catch (e) { if (mine === page) main.replaceChildren(h("p", { class: "bad" }, e.message), h("div", {}, h("button", { onclick: route }, "Try again"))); }
 }
+// The name in the corner, or Search when already there, leads back to the cards.
+document.querySelectorAll('header a[href="#search"]').forEach((a) => a.addEventListener("click", () => {
+  const here = (location.hash || "#search") === "#search";
+  if (!here && !a.classList.contains("brand")) return;
+  last = { q: "", type: "all", data: null };
+  if (here) route();
+}));
 addEventListener("hashchange", () => { main.replaceChildren(h("p", { class: "soft" }, "Loading…")); route(); });
 route();

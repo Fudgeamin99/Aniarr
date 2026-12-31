@@ -4,11 +4,12 @@ import sqlite3
 import time
 
 DEFAULTS = {
-    "resolution": 1080,
+    "resolution": 0,          # 0: the highest there is
     "min_seeds": 1,
     "pack_wait_hours": 0,
     "interval_minutes": 30,
     "stall_hours": 24,
+    "dub": 1,                 # 1: anime in English first, Japanese only when there is no dub
     "skip_words": "CAM, HDCAM, TS, HDTS, TELESYNC",
 }
 
@@ -20,6 +21,7 @@ CREATE TABLE IF NOT EXISTS shows(id INTEGER PRIMARY KEY, name TEXT, data TEXT, s
 CREATE TABLE IF NOT EXISTS grabs(hash TEXT PRIMARY KEY, title TEXT, show_id INTEGER, kind TEXT, season INTEGER,
   coverage TEXT, wanted TEXT, state TEXT DEFAULT 'active', reconciled INTEGER DEFAULT 0, added REAL);
 CREATE TABLE IF NOT EXISTS blocked(hash TEXT PRIMARY KEY, title TEXT);
+CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY, data TEXT, at REAL);
 """
 
 
@@ -29,6 +31,15 @@ class DB:
         self.c.row_factory = sqlite3.Row
         self.c.execute("PRAGMA journal_mode=WAL")
         self.c.executescript(SCHEMA)
+        if self.c.execute("PRAGMA user_version").fetchone()[0] < 1:
+            self.c.execute("ALTER TABLE indexers ADD COLUMN ping INTEGER")
+            self.c.execute("ALTER TABLE indexers ADD COLUMN checked REAL")
+            # "Highest available" is new. Older installs switch to it once.
+            self.c.execute("DELETE FROM settings WHERE k='resolution'")
+            self.c.execute("PRAGMA user_version=1")
+        if self.c.execute("PRAGMA user_version").fetchone()[0] < 2:
+            self.c.execute("ALTER TABLE grabs ADD COLUMN dub INTEGER")   # 0: English was wanted but not found
+            self.c.execute("PRAGMA user_version=2")
         if not self.c.execute("SELECT 1 FROM settings WHERE k='seeded'").fetchone():
             # nekoBT answers without a key; one can be added in Settings.
             self.c.execute("INSERT INTO indexers(name,url,apikey,caps) VALUES(?,?,?,?)",
@@ -79,7 +90,7 @@ class DB:
             g["wanted"] = {tuple(x) for x in json.loads(g["wanted"])}
         return rows
 
-    def add_grab(self, h, title, show_id, kind, season, coverage, wanted):
-        self.run("INSERT OR REPLACE INTO grabs(hash,title,show_id,kind,season,coverage,wanted,state,reconciled,added) "
-                 "VALUES(?,?,?,?,?,?,?,'active',0,?)", h, title, show_id, kind, season,
-                 json.dumps(sorted(coverage)), json.dumps(sorted(wanted)), time.time())
+    def add_grab(self, h, title, show_id, kind, season, coverage, wanted, dub=None):
+        self.run("INSERT OR REPLACE INTO grabs(hash,title,show_id,kind,season,coverage,wanted,state,reconciled,added,dub) "
+                 "VALUES(?,?,?,?,?,?,?,'active',0,?,?)", h, title, show_id, kind, season,
+                 json.dumps(sorted(coverage)), json.dumps(sorted(wanted)), time.time(), dub)

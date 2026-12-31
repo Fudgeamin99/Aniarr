@@ -4,6 +4,7 @@ import base64
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import sys
@@ -15,10 +16,12 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from .browse import Browse
 from .db import DB
 from .engine import Engine, EpisodeMap, blocked_word, res_score
-from .parser import norm, parse, title_matches
-from .sources import QBit, SourceError, Torznab, TVMaze
+from .parser import audio, has_dub, norm, parse, tidy, title_matches
+from .sources import MAL, Neko, QBit, SourceError, Torznab, TVMaze, is_neko
+from .update import Updater
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)   # its request lines would log API keys
@@ -37,11 +40,7 @@ Accepted=true
 [BitTorrent]
 Session\\DefaultSavePath={DOWNLOADS}/Other
 Session\\Port={BT_PORT}
-Session\\QueueingSystemEnabled=true
-Session\\MaxActiveDownloads=8
-Session\\MaxActiveTorrents=30
-Session\\MaxActiveUploads=20
-Session\\IgnoreSlowTorrentsForQueueing=true
+Session\\QueueingSystemEnabled=false
 Session\\Preallocation=false
 
 [Preferences]
@@ -50,6 +49,16 @@ WebUI\\Address=127.0.0.1
 WebUI\\Port={QB_PORT}
 WebUI\\LocalHostAuth=false
 """
+
+
+async def full_speed():
+    """Set on every start, so installs made by an older version get it too."""
+    for _ in range(60):
+        try:
+            await app.state.engine.qb.full_speed()
+            return
+        except SourceError:
+            await asyncio.sleep(2)
 
 
 async def keep_qbittorrent():
@@ -64,7 +73,9 @@ async def keep_qbittorrent():
             proc = await asyncio.create_subprocess_exec(
                 "qbittorrent-nox", f"--profile={CONFIG}", f"--webui-port={QB_PORT}",
                 stdout=asyncio.subprocess.DEVNULL)
+            speed = asyncio.create_task(full_speed())
             code = await proc.wait()
+            speed.cancel()
             log.error("qBittorrent stopped (code %s), restarting", code)
             await asyncio.sleep(5)
     finally:
@@ -84,6 +95,8 @@ async def lifespan(app):
     db = DB(CONFIG / "aniarr.db")
     app.state.db = db
     app.state.engine = Engine(db, Torznab(), TVMaze(), QBit(f"http://127.0.0.1:{QB_PORT}"), DOWNLOADS)
+    app.state.browse = Browse(db, Neko(), app.state.engine.tv, MAL())
+    app.state.updater = Updater(CONFIG)
     e = app.state.engine
     tasks = [asyncio.create_task(t) for t in (keep_qbittorrent(), e.loop_quick(), e.loop_slow())]
     yield
@@ -123,7 +136,7 @@ async def guard(req: Request, call_next):
     if req.method != "GET" and req.headers.get("x-aniarr") != "1":
         return Response("Missing header", 403)
     r = await call_next(req)
-    r.headers["Content-Security-Policy"] = ("default-src 'self'; img-src 'self' https://static.tvmaze.com; "
+    r.headers["Content-Security-Policy"] = ("default-src 'self'; img-src 'self' https://static.tvmaze.com " + " ".join("https://" + h for h in Neko.IMAGES + MAL.IMAGES) + "; "
                                             "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
     r.headers["X-Content-Type-Options"] = "nosniff"
     r.headers["Cache-Control"] = "no-cache"
@@ -187,12 +200,14 @@ async def search(q: str, type: str = "all"):
         kind = "movie" if r["movie"] else "pack" if rel.is_pack else "episode" if rel.episodes else "other"
         rid = secrets.token_urlsafe(9)
         results[rid] = {**r, "kind": kind}
-        rows.append({"id": rid, "title": r["title"], "site": r["site"], "size": r["size"], "seeds": r["seeds"], "kind": kind,
+        langs = audio(r["title"])
+        dub_ok = bool(langs and "en" in langs) or not (r["anime"] and st["dub"])
+        rows.append({"id": rid, "audio": "" if langs is None else "English dub" if "en" in langs else "Japanese" if "ja" in langs else "Other", "title": tidy(r["title"]), "site": r["site"], "size": r["size"], "seeds": r["seeds"], "kind": kind,
                      "resolution": rel.resolution, "seasons": sorted(rel.seasons),
-                     "_k": (res_score(rel.resolution, st["resolution"]), r["seeds"] or 0)})
+                     "_k": (dub_ok, res_score(rel.resolution, st["resolution"]), r["seeds"] or 0)})
     while len(results) > 2000:
         results.pop(next(iter(results)))
-    # Dead torrents last, then the preferred quality, then seeds.
+    # Dead torrents last, then English audio for anime, then quality, then seeds.
     rows.sort(key=lambda r: (r["seeds"] != 0, *r.pop("_k")), reverse=True)
     errors = [f"{i['name']}: {i['error']}" for i in db().all("SELECT name,error FROM indexers WHERE error!=''")]
     return {"shows": matches, "releases": rows, "errors": errors}
@@ -205,17 +220,18 @@ async def grab(id: str = Body(embed=True)):
         raise HTTPException(410, "This search is too old. Search again.")
     rel = parse(r["title"])
     kind = r["kind"]
+    no_dub = "This release does not list an English dub." if r["anime"] and db().settings()["dub"] and not has_dub(r["title"]) else ""
     if kind in ("pack", "episode"):
         season = min(rel.seasons) if len(rel.seasons) == 1 else None
         for s in db().shows():
             if title_matches(rel, [s["name"], *s["aliases"], *s["data"].get("akas", [])]):
                 cov = EpisodeMap(s["data"]).coverage(rel)
                 await eng().grab(r["link"], r["title"], s["id"], kind, season, s["name"], cov, cov)
-                return {"ok": True}
+                return {"ok": True, "warning": no_dub}
         await eng().grab(r["link"], r["title"], None, kind, season, rel.title or r["title"])
     else:
         await eng().grab(r["link"], r["title"], None, kind)
-    return {"ok": True}
+    return {"ok": True, "warning": no_dub}
 
 
 @app.post("/api/add/magnet")
@@ -238,6 +254,23 @@ async def add_file(req: Request):
     return {"ok": True}
 
 
+# ---------- what is on nekoBT ----------
+
+@app.get("/api/browse")
+async def browse(sort: str = "new", n: int = 10):
+    if not any(is_neko(i) for i in db().all("SELECT url FROM indexers")):
+        return {"off": True}
+    return await app.state.browse.cards(sort if sort in ("new", "popular") else "new", max(1, min(n, 200)))
+
+
+@app.get("/api/media/{mid}")
+async def media(mid: str):
+    """Where a card leads: a show page, or a search when there is no episode list for it."""
+    if not re.fullmatch(r"[sm]\d+", mid):
+        raise HTTPException(404, "That title is gone.")
+    return await app.state.browse.target(mid)
+
+
 # ---------- shows ----------
 
 @app.get("/api/shows")
@@ -246,7 +279,7 @@ async def shows():
     for s in db().shows():
         em = EpisodeMap(s["data"])
         want = set().union(*(em.season(n) for n in s["seasons"]))
-        out.append({"id": s["id"], "name": s["name"], "image": s["data"]["image"], "status": s["status"],
+        out.append({"id": s["id"], "name": s["name"], "image": s["data"]["image"], "status": s["status"], "warning": eng().dub_warning(s),
                     "have": len(want & eng().owned(s["id"])), "want": len(want)})
     return out
 
@@ -264,14 +297,21 @@ async def show(sid: int):
     for g in db().grabs(sid) if s else []:
         if g["kind"] == "pack" and g["state"] == "active":
             for n in {x[0] for x in g["coverage"]}:
-                packs.setdefault(n, []).append(g["title"])
+                packs.setdefault(n, []).append(tidy(g["title"]))
     seasons = []
     for n in EpisodeMap(data).seasons:
         eps = sorted((e for e in data["episodes"] if e["s"] == n), key=lambda e: e["e"])
         seasons.append({"n": n, "on": tracked["seasons"] is None or n in tracked["seasons"], "packs": packs.get(n, []),
                         "episodes": [{"e": e["e"], "name": e["name"], "state": states[(n, e["e"])]} for e in eps]})
     return {"id": sid, "name": data["name"], "year": data["year"], "image": data["image"], "url": data["url"], "tracked": bool(s),
-            "aliases": tracked["aliases"], "status": tracked["status"], "busy": sid in eng().running, "seasons": seasons}
+            "aliases": tracked["aliases"], "status": tracked["status"], "warning": eng().dub_warning(tracked) if s else "", "busy": sid in eng().running, "seasons": seasons}
+
+
+@app.get("/api/shows/{sid}/about")
+async def about(sid: int):
+    s = db().show(sid)
+    data = s["data"] if s and "text" in s["data"] else await eng().tv.show(sid)   # older installs stored no description
+    return await app.state.browse.about(data)
 
 
 @app.post("/api/shows/{sid}")
@@ -305,11 +345,12 @@ async def downloads():
     out = []
     for h, t in sorted(live.items(), key=lambda x: (x[1]["progress"] >= 1, -x[1]["added_on"])):
         g = known.get(h, {})
-        out.append({"hash": h, "title": g.get("title") or t["name"], "kind": g.get("kind", "other"), "tracked": bool(g.get("show_id")),
+        out.append({"hash": h, "title": tidy(g.get("title") or t["name"]), "kind": g.get("kind", "other"), "tracked": bool(g.get("show_id")), "no_dub": g.get("dub") == 0,
                     "progress": t["progress"], "size": t["size"], "down": t["dlspeed"], "up": t["upspeed"], "eta": t["eta"],
                     "state": t["state"], "seeds": t["num_seeds"]})
     d = shutil.disk_usage(DOWNLOADS)
-    return {"items": out, "down": tr["dl_info_speed"], "up": tr["up_info_speed"], "free": d.free}
+    return {"items": out, "down": tr["dl_info_speed"], "up": tr["up_info_speed"], "free": d.free,
+            "port": BT_PORT, "open": tr.get("connection_status") == "connected"}
 
 
 @app.post("/api/downloads/{h}/{action}")
@@ -343,7 +384,8 @@ async def download_action(h: str, action: str):
 
 @app.get("/api/settings")
 async def get_settings():
-    ix = [{"id": i["id"], "name": i["name"], "url": i["url"], "key": bool(i["apikey"]), "error": i["error"]}
+    ix = [{"id": i["id"], "name": i["name"], "url": i["url"], "key": bool(i["apikey"]), "error": i["error"],
+           "ping": i["ping"], "checked": i["checked"]}
           for i in db().all("SELECT * FROM indexers ORDER BY id")]
     return {"settings": db().settings(), "sites": ix}
 
@@ -359,8 +401,8 @@ async def put_settings(d: dict = Body()):
 
 async def check_site(ix):
     caps = await eng().tz.caps(ix)
-    await eng().tz.search({**ix, "caps": json.dumps(caps)}, q="test")   # some sites only check the key here
-    return json.dumps(caps)
+    await eng().tz.search({**ix, "caps": json.dumps(caps)})   # the newest releases; some sites only check the key here
+    return json.dumps(caps), eng().tz.ping[ix["url"]], time.time()
 
 
 @app.post("/api/sites")
@@ -368,8 +410,9 @@ async def add_site(name: str = Body(), url: str = Body(), apikey: str = Body(def
     if not url.strip().startswith(("http://", "https://")):
         raise HTTPException(400, "The address must start with http:// or https://")
     ix = {"name": name.strip()[:60] or "Site", "url": url.strip(), "apikey": apikey.strip(), "caps": ""}
-    caps = await check_site(ix)
-    db().run("INSERT INTO indexers(name,url,apikey,caps) VALUES(?,?,?,?)", ix["name"], ix["url"], ix["apikey"], caps)
+    caps, ping, at = await check_site(ix)
+    db().run("INSERT INTO indexers(name,url,apikey,caps,ping,checked) VALUES(?,?,?,?,?,?)",
+             ix["name"], ix["url"], ix["apikey"], caps, ping, at)
     return {"ok": True}
 
 
@@ -381,18 +424,33 @@ async def test_site(i: int, apikey: str | None = Body(default=None, embed=True))
     if apikey is not None:
         ix["apikey"] = apikey.strip()
     try:
-        caps = await check_site(ix)
+        caps, ping, at = await check_site(ix)
     except SourceError as e:
-        db().run("UPDATE indexers SET error=? WHERE id=?", str(e), i)
+        db().run("UPDATE indexers SET error=?, checked=? WHERE id=?", str(e), time.time(), i)
         raise
-    db().run("UPDATE indexers SET caps=?, apikey=?, error='' WHERE id=?", caps, ix["apikey"], i)
-    return {"ok": True}
+    db().run("UPDATE indexers SET caps=?, apikey=?, error='', ping=?, checked=? WHERE id=?", caps, ix["apikey"], ping, at, i)
+    return {"ok": True, "ping": ping}
 
 
 @app.delete("/api/sites/{i}")
 async def del_site(i: int):
     db().run("DELETE FROM indexers WHERE id=?", i)
     return {"ok": True}
+
+
+# ---------- updates ----------
+
+@app.get("/api/update")
+async def update_status(force: bool = False):
+    return await app.state.updater.check(force)
+
+
+@app.post("/api/update")
+async def update_install():
+    build = await app.state.updater.install()
+    log.info("installed build %s, restarting", build)
+    later(app.state.updater.restart())
+    return {"build": build}
 
 
 @app.get("/")
