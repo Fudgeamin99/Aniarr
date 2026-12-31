@@ -34,7 +34,7 @@ Then run:
 
 Open http://localhost:8080. Any user name works, with your password.
 
-nekoBT is already set up. It works without an API key; you can add yours in Settings.
+nekoBT and Nyaa are already set up. nekoBT works without an API key; you can add yours in Settings. Nyaa has none.
 
 To change `BT_PORT`, change it in all three places: the setting and both sides of the two port lines.
 
@@ -88,7 +88,9 @@ Aniarr opens each torrent's file list to check what is really inside, so a pack 
 
 ## Other sites
 
-nekoBT only covers anime. For other TV and movies, add any site with a Torznab address in Settings. Prowlarr and Jackett can give you one for most sites. If they run on the same computer, use `host.docker.internal` (Docker Desktop) or the computer's network address instead of `localhost`.
+Nyaa bans visitors who ask too often, so Aniarr asks it slowly, reuses its answers for up to 3 hours and stays away for an hour if it is turned away. If you removed it, add it back with the address `https://nyaa.si/`.
+
+nekoBT and Nyaa only cover anime. For other TV and movies, add any site with a Torznab address in Settings. Prowlarr and Jackett can give you one for most sites. If they run on the same computer, use `host.docker.internal` (Docker Desktop) or the computer's network address instead of `localhost`.
 
 ## Files
 
